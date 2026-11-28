@@ -13,8 +13,8 @@
       <p class="hint">点击后允许浏览器打开 PassManager。登录完成后，新打开的标签页会自动关闭，这个页面回到原来的位置。</p>
     </div>
     {# 等待：已请本机的 PassManager 登录，这里自动进入 #}
-    <div id="login-wait" hidden>
-      <div class="auth-icon wait">{{ icon("clock") }}</div>
+    <div id="login-wait" role="status" hidden>
+      <div class="auth-icon"><span class="spinner" aria-hidden="true"></span></div>
       <h1>等待你的电脑完成登录</h1>
       <p class="lede">已请你电脑上的 PassManager 登录。浏览器询问是否打开 PassManager 时，选择打开。</p>
       <p class="hint">登录完成后这个页面会自动进入；中途打开的新标签页会自己关闭，不用管它。</p>

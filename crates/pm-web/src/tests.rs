@@ -1605,15 +1605,19 @@ async fn login_page_switches_to_waiting_and_done() {
     assert_eq!(r.status, StatusCode::OK);
     let b = &r.body;
     // 三块：开始显示，等待与成功先藏着
-    for (id, hidden) in [("login-start", false), ("login-wait", true), ("login-done", true)] {
-        let tag = format!("<div id=\"{id}\"{}>", if hidden { " hidden" } else { "" });
+    for (id, extra) in [("login-start", ""), ("login-wait", " role=\"status\" hidden"), ("login-done", " hidden")] {
+        let tag = format!("<div id=\"{id}\"{extra}>");
         assert_eq!(b.matches(&tag).count(), 1, "{tag}: {b}");
     }
     // 帮助在三块之后，不属于任何一块
     let (help, done) = (b.find("<details id=\"login-help\">").unwrap(), b.find("<div id=\"login-done\" hidden>").unwrap());
     assert!(help > done, "帮助在三块之外");
     // 等待块：再试一次（同一个协议链接）与返回
-    let wait = &b[b.find("<div id=\"login-wait\" hidden>").unwrap()..done];
+    let wait = &b[b.find("<div id=\"login-wait\" role=\"status\" hidden>").unwrap()..done];
+    // 等待时的转圈：纯 CSS（不靠脚本），读屏软件跳过它，状态由 role="status" 念出
+    assert!(wait.contains("<span class=\"spinner\" aria-hidden=\"true\"></span>"), "{wait}");
+    let css = include_str!("../static/style.css");
+    assert!(css.contains(".spinner{") && css.contains("animation:pm-spin") && css.contains("@keyframes pm-spin"));
     assert!(
         wait.contains("href=\"passmanager-web://login\"") && wait.contains("id=\"login-back\"") && wait.contains("type=\"button\""),
         "{wait}"

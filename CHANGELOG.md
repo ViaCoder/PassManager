@@ -4,6 +4,16 @@ English | [简体中文](CHANGELOG.zh-CN.md)
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.3.11-rc.32] - 2026-11-28
+
+### Changed
+
+- **A loading spinner while one-click login waits.** The waiting card on the login page and the "正在进入" page in the new
+  tab show a spinning ring made with CSS only (no script), and the waiting card is a `role="status"` region so screen
+  readers announce it. With reduced motion turned on the ring stands still. The small inline script stays for what HTML
+  cannot do (switching the card on click, closing the new tab, returning the original page at once); without JavaScript
+  login still works.
+
 ## [0.3.11-rc.31] - 2026-11-28
 
 ### Changed
