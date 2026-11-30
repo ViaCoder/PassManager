@@ -225,6 +225,27 @@ details.help>summary+.field{margin-top:var(--s3)}
 .form:has(#f-kind option[value=password]:checked) :is(.k-fields,.k-ssh){display:none}
 .form:has(#f-kind option[value=ssh-key]:checked) .k-fields{display:none}
 .form:has(#f-kind option[value=fields]:checked) :is(.k-single,.k-ssh){display:none}
+/* 一两行的说明按内容自动长高（不支持 field-sizing 的浏览器按 rows 显示，可以拖大） */
+textarea.short{field-sizing:content;min-height:calc(2lh + 1rem + 2px);max-height:16rem}
+/* 条目编辑页的"保存/取消"：粘在窗口底部，滚到哪里都能保存；只在主表单范围内粘住，到中继策略卡片前就停下（那张卡片单独保存） */
+.form:has(#f-kind)>.form-actions{position:sticky;bottom:var(--s3);z-index:5;margin:0 0 var(--s4);padding:var(--s3) var(--s4);
+  background:color-mix(in srgb,var(--surface) 94%,transparent);-webkit-backdrop-filter:blur(8px);backdrop-filter:blur(8px);
+  border:1px solid var(--line2);border-radius:var(--radius);box-shadow:0 4px 16px rgba(16,24,40,.12)}
+/* 用键盘跳到下一个输入框时，不让它停在底部操作条下面 */
+html:has(.form #f-kind){scroll-padding-bottom:6rem}
+/* 宽屏：条目编辑页的每张卡片分两栏，左边是分区标题和它的按钮或标记，右边是输入项并且填满这一栏（不再留半张卡片的空白） */
+@media (min-width:960px){
+  .form:has(#f-kind)>.card,.form:has(#f-kind)~#relay{display:grid;grid-template-columns:12rem minmax(0,1fr);column-gap:var(--s6);align-items:start}
+  .form:has(#f-kind)>.card>*,.form:has(#f-kind)~#relay>*{grid-column:2}
+  .form:has(#f-kind)>.card>:is(.card-title,.card-head),.form:has(#f-kind)~#relay>.card-head{grid-column:1;grid-row:1/span 40;margin:0;max-width:none}
+  .form:has(#f-kind)>.card>.card-head,.form:has(#f-kind)~#relay>.card-head{flex-direction:column;align-items:flex-start;gap:var(--s3)}
+  :is(.form:has(#f-kind)>.card,.form:has(#f-kind)~#relay) :is(input:not([type=checkbox]),select,textarea,.keys,.hint,fieldset){max-width:none}
+  .form:has(#f-kind)~#relay details.confirm{justify-self:start}
+  /* 右栏变宽后四个上限仍是 2×2（auto-fill 会排成 3+1） */
+  .form:has(#f-kind)~#relay details fieldset{grid-template-columns:repeat(2,minmax(0,1fr))}
+  /* 底部操作条里的按钮和右栏的输入框左边对齐 */
+  .form:has(#f-kind)>.form-actions{padding-left:calc(var(--s5) + 12rem + var(--s6) + 1px)}
+}
 
 /* 按钮 */
 button,.btn{display:inline-flex;align-items:center;justify-content:center;gap:.4rem;font:inherit;font-weight:600;font-size:var(--fs-md);line-height:1.4;padding:.5rem 1rem;border:1px solid transparent;border-radius:var(--radius-sm);background:var(--acc);color:var(--acc-fg);cursor:pointer;text-decoration:none;white-space:nowrap;transition:background-color .15s,border-color .15s,color .15s}

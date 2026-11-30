@@ -1731,6 +1731,8 @@ async fn masked_keys_and_show_all() {
     assert!(!edit.body.contains(SECRET) && !edit.body.contains(tail), "编辑页不露出任何一段");
     assert!(edit.body.contains("••••••••") && edit.body.contains("form=\"show-form\"") && edit.body.contains("id=\"show-form\""));
     assert!(edit.body.contains("全部显示") && !edit.body.contains("readonly"));
+    // 编辑页里的按钮都是同一个尺寸（小号只留给表格行）
+    assert!(!edit.body.contains(" small\""), "编辑页没有小号按钮");
     // 没有 CSRF、GET、未登录：都拿不到
     assert_eq!(send(&st, Method::POST, "/entries/gh/show", Some(&cookie), Some("csrf=nope"), &[]).await.status, StatusCode::FORBIDDEN);
     assert_eq!(send(&st, Method::GET, "/entries/gh/show", Some(&cookie), None, &[]).await.status, StatusCode::METHOD_NOT_ALLOWED);
@@ -2317,4 +2319,37 @@ async fn relay_policy_card_on_the_edit_page() {
     // 没有策略时再删：说明原因。
     let again = send(&st, Method::POST, "/entries/openrouter/relay/delete", Some(&cookie), Some(&format!("csrf={csrf}")), &[]).await;
     assert_eq!(again.status, StatusCode::BAD_REQUEST);
+}
+
+/// 条目编辑页（详细设置）的排版：表单与详情页里的按钮一个尺寸（小号只留给表格行）；
+/// 宽屏两栏；"保存/取消"粘在窗口底部，但只在主表单里（中继策略卡片在表单外，单独保存）；说明框按内容长高。
+#[test]
+fn entry_form_layout_and_one_button_size() {
+    // 两个详情类模板里都没有小号按钮
+    for (name, src) in
+        [("entry_form.html", include_str!("../templates/entry_form.html")), ("otp_item.html", include_str!("../templates/otp_item.html"))]
+    {
+        assert!(!src.contains(" small\""), "{name} 里没有小号按钮");
+    }
+    // 操作条在主表单里，中继策略卡片在主表单之后（不在同一个 form 里）
+    let f = include_str!("../templates/entry_form.html");
+    let actions = f.find("<div class=\"form-actions\">").unwrap();
+    // 主表单的结束标签：中继卡片的条件块之前最近的 </form>（不比换行符，Windows 检出是 CRLF）
+    let form_end = f[..f.find("{% if original and relay_shown %}").unwrap()].rfind("</form>").unwrap();
+    let relay = f.find("<section class=\"card\" id=\"relay\">").unwrap();
+    assert!(actions < form_end && form_end < relay, "操作条在主表单里，中继卡片在表单外");
+    // 说明框：不支持 field-sizing 的浏览器至少显示 3 行
+    assert!(f.contains("rows=\"3\" class=\"short\""));
+    // 样式：粘住的操作条（只限条目表单）、焦点不停在它下面、宽屏两栏、说明框自动长高
+    let css = include_str!("../static/style.css");
+    for must in [
+        ".form:has(#f-kind)>.form-actions{position:sticky;bottom:",
+        "html:has(.form #f-kind){scroll-padding-bottom:",
+        "grid-template-columns:12rem minmax(0,1fr)",
+        "textarea.short{field-sizing:content;",
+        // 中继策略的四个上限在宽屏右栏里仍是 2×2
+        "#relay details fieldset{grid-template-columns:repeat(2,minmax(0,1fr))}",
+    ] {
+        assert!(css.contains(must), "{must}");
+    }
 }

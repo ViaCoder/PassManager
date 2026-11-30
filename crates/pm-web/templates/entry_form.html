@@ -41,14 +41,14 @@
     </div>
     <div class="field">
       <label for="f-note">说明 <span class="opt">可选</span></label>
-      <textarea id="f-note" name="note" maxlength="200" rows="2" class="short">{{ form.note }}</textarea>
+      <textarea id="f-note" name="note" maxlength="200" rows="3" class="short">{{ form.note }}</textarea>
     </div>
   </section>
 
   <section class="card">
     <div class="card-head">
       <h2 class="card-title">{{ icon("key") }}密钥</h2>
-      {% if original %}{% if shown %}<a class="btn secondary small" href="/entries/{{ original | urlencode }}/edit">{{ icon("lock") }}隐藏</a>{% else %}<button class="secondary small" form="show-form">{{ icon("unlock") }}全部显示</button>{% endif %}{% endif %}
+      {% if original %}{% if shown %}<a class="btn secondary" href="/entries/{{ original | urlencode }}/edit">{{ icon("lock") }}隐藏</a>{% else %}<button class="secondary" form="show-form">{{ icon("unlock") }}全部显示</button>{% endif %}{% endif %}
     </div>
     <div class="field">
       <label for="f-kind">类型</label>
@@ -173,8 +173,8 @@
   </form>
   {% if relay.exists %}
   <details class="confirm">
-    <summary class="btn danger-outline small">{{ icon("trash") }}删除策略</summary>
-    <form method="post" action="/entries/{{ original | urlencode }}/relay/delete" class="confirm-box"><input type="hidden" name="csrf" value="{{ csrf }}"><span>删除 <code>{{ original }}</code> 的中继策略？之后这个凭据不能再经 <code>passmanager run --http</code> 使用。</span><button class="danger small">{{ icon("trash") }}确认删除</button></form>
+    <summary class="btn danger-outline">{{ icon("trash") }}删除策略</summary>
+    <form method="post" action="/entries/{{ original | urlencode }}/relay/delete" class="confirm-box"><input type="hidden" name="csrf" value="{{ csrf }}"><span>删除 <code>{{ original }}</code> 的中继策略？之后这个凭据不能再经 <code>passmanager run --http</code> 使用。</span><button class="danger">{{ icon("trash") }}确认删除</button></form>
   </details>
   {% endif %}
 </section>

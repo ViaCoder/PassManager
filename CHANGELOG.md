@@ -4,6 +4,23 @@ English | [简体中文](CHANGELOG.zh-CN.md)
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.3.11-rc.33] - 2026-11-30
+
+### Changed
+
+- **A tidier entry edit page.** On wide screens each card has two columns: the section title with its button or badge on
+  the left ("全部显示", "未设置", "已启用"), and the inputs on the right filling the rest of the card, so half of every
+  card is no longer empty. "保存 / 取消" stays at the bottom of the window while you scroll the entry form and stops
+  before the relay policy card, which keeps its own "保存策略". The note box grows with its text. Narrow screens keep one
+  column.
+- **One button size on detail pages.** The entry edit page and the two-step verification account page use the standard
+  button size everywhere; the small size is left to actions inside table rows.
+
+### Security
+
+- curve25519-dalek 5.0.0 → 5.1.0 (RUSTSEC-2026-0620, wrong results from scalar multiplication in the AVX-512 backend);
+  it comes in through russh for SSH keys and key exchange.
+
 ## [0.3.11-rc.32] - 2026-11-28
 
 ### Changed
