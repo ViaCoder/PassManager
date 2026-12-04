@@ -63,6 +63,9 @@ pub fn relay_set(_: pm_proto::RelayPolicyView) -> ExitCode {
 pub fn relay_remove(_: String) -> ExitCode {
     linux_only()
 }
+pub fn relay_switch(_: String, _: bool) -> ExitCode {
+    linux_only()
+}
 pub fn token_list() -> ExitCode {
     linux_only()
 }

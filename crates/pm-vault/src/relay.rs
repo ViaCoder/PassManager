@@ -67,6 +67,31 @@ pub struct RelayPolicy {
     pub max_bytes_day: u64,
 }
 
+/// 中继开关（v8 新增，网页上设置）：只记与默认不同的状态。没有这一行时，有策略就是按规则放行。
+/// - `off`：关闭中继，策略保留，再打开时照旧生效；
+/// - `open`：不限制路径（不按"允许的请求"匹配），管理凭据或账号的路径、编码绕过、方法白名单仍照常拒绝。
+///   这时策略行的"允许的请求"可以为空；回退到不认识这张表的旧程序时，空规则按"什么都不放行"处理。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelaySwitch {
+    /// 条目的引用名。
+    pub entry: String,
+    pub off: bool,
+    pub open: bool,
+}
+
+/// 网页上打开中继、条目还没有策略时用的认证头：单值条目发 `{{secret}}`；多字段条目先找名字像密钥的字段
+/// （api_key、key、token 等，不分大小写），没有就用第一个字段。保存后可以在网页上改。
+pub fn default_auth(e: &Entry) -> String {
+    const LIKELY: &[&str] = &["api_key", "apikey", "api-key", "key", "token", "access_token", "secret", "password"];
+    let field = if e.fields.is_empty() {
+        crate::model::AUTO_PLACEHOLDER.to_string()
+    } else {
+        let likely = e.fields.iter().find(|f| LIKELY.iter().any(|n| f.name.eq_ignore_ascii_case(n)));
+        likely.or(e.fields.first()).map(|f| f.name.clone()).unwrap_or_default()
+    };
+    format!("Authorization: Bearer {{{{{field}}}}}")
+}
+
 /// 拆开 `方法 路径`：方法必须在 [`RELAY_METHODS`] 里，路径按 [`check_rule_path`] 校验。
 pub fn parse_allow(s: &str) -> Result<(String, String), String> {
     let mut it = s.split_whitespace();
@@ -161,6 +186,15 @@ pub fn decode_path(path: &str) -> Result<Vec<String>, String> {
 
 /// 请求是否在策略之内：方法与解码后的路径匹配某条规则，而且没有一段是永不放行的。
 pub fn path_allowed(p: &RelayPolicy, method: &str, path: &str) -> Result<(), String> {
+    path_allowed_mode(p, false, method, path)
+}
+
+/// 同 [`path_allowed`]；`open` 为真（中继开关设成不限制路径）时不按规则匹配，其余检查不变。
+pub fn path_allowed_mode(p: &RelayPolicy, open: bool, method: &str, path: &str) -> Result<(), String> {
+    // 方法白名单不因"不限制路径"放宽
+    if !RELAY_METHODS.iter().any(|m| m.eq_ignore_ascii_case(method)) {
+        return Err(format!("不支持的方法 {method}"));
+    }
     let segs = decode_path(path)?;
     // 末尾的 `/`（最后一段为空）不改变匹配：/v1/models/ 与 /v1/models 相同
     let segs: Vec<&str> = match segs.split_last() {
@@ -172,6 +206,10 @@ pub fn path_allowed(p: &RelayPolicy, method: &str, path: &str) -> Result<(), Str
     }
     if segs.iter().any(|s| is_forbidden_segment(s)) {
         return Err("管理凭据或账号的路径永远不放行".into());
+    }
+    // 不限制路径：通过了上面的解码、空段与禁止段检查就放行
+    if open {
+        return Ok(());
     }
     for rule in &p.allow {
         let Ok((m, rp)) = parse_allow(rule) else { continue };
@@ -260,6 +298,11 @@ pub fn narrow(policy: u64, run: u64) -> u64 {
 
 /// 校验并规范化策略：条目必须存在、允许 HTTP，认证头的占位符必须是这个条目自己的值。
 pub fn validate_relay(p: &mut RelayPolicy, e: &Entry) -> Result<(), String> {
+    validate_relay_mode(p, e, false)
+}
+
+/// 同 [`validate_relay`]；`open` 为真（不限制路径）时"允许的请求"可以为空，写了的照常校验并保留。
+pub fn validate_relay_mode(p: &mut RelayPolicy, e: &Entry, open: bool) -> Result<(), String> {
     if p.entry != e.name {
         return Err("策略与条目不一致".into());
     }
@@ -269,7 +312,7 @@ pub fn validate_relay(p: &mut RelayPolicy, e: &Entry) -> Result<(), String> {
     if e.is_private_key() {
         return Err("SSH 私钥不能用作 HTTP 凭据".into());
     }
-    if p.allow.is_empty() {
+    if p.allow.is_empty() && !open {
         return Err("至少写一条允许的请求（--allow '方法 路径'）".into());
     }
     let mut allow = Vec::new();
@@ -502,5 +545,50 @@ mod tests {
         let mut q = policy(&["GET /v1/x"]);
         q.entry = "other".into();
         assert!(validate_relay(&mut q, &e).is_err());
+    }
+
+    #[test]
+    fn open_mode_skips_rules_but_keeps_the_guards() {
+        // 不限制路径：没有任何规则也放行普通路径
+        let p = policy(&[]);
+        assert!(path_allowed_mode(&p, true, "POST", "/v1/chat/completions").is_ok());
+        assert!(path_allowed_mode(&p, true, "get", "/v1/models/x/").is_ok(), "方法不分大小写");
+        // 同一份空策略按规则模式什么都不放行（回退到旧程序时就是这样）
+        assert!(path_allowed(&p, "POST", "/v1/chat/completions").is_err());
+        // 管理凭据或账号的路径、编码绕过、空段、不支持的方法仍然拒绝
+        for bad in ["/v1/keys", "/api/v1/auth/x", "/v1/billing", "/v1/a%2Fb", "/v1/../keys", "/v1//x"] {
+            assert!(path_allowed_mode(&p, true, "GET", bad).is_err(), "{bad}");
+        }
+        assert!(path_allowed_mode(&p, true, "TRACE", "/v1/x").is_err() && path_allowed_mode(&p, true, "CONNECT", "/v1/x").is_err());
+        // 有规则时不限制路径也不受规则约束；关掉 open 又按规则
+        let q = policy(&["GET /v1/models"]);
+        assert!(path_allowed_mode(&q, true, "POST", "/v1/other").is_ok() && path_allowed_mode(&q, false, "POST", "/v1/other").is_err());
+    }
+
+    #[test]
+    fn open_mode_allows_an_empty_rule_list() {
+        let e = entry(&[], &["http"]);
+        assert!(validate_relay_mode(&mut policy(&[]), &e, true).is_ok());
+        assert!(validate_relay_mode(&mut policy(&[]), &e, false).is_err() && validate_relay(&mut policy(&[]), &e).is_err());
+        // 写了的规则照常校验与规范化；条目仍要允许 http，私钥仍然不行
+        let mut q = policy(&["get /v1/x", "GET /v1/x"]);
+        validate_relay_mode(&mut q, &e, true).unwrap();
+        assert_eq!(q.allow, vec!["GET /v1/x".to_string()]);
+        assert!(validate_relay_mode(&mut policy(&["GET /v1/*/x"]), &e, true).is_err());
+        assert!(validate_relay_mode(&mut policy(&[]), &entry(&[], &["ssh"]), true).is_err());
+    }
+
+    #[test]
+    fn default_auth_picks_the_credential_placeholder() {
+        assert_eq!(default_auth(&entry(&[], &["http"])), "Authorization: Bearer {{secret}}");
+        assert_eq!(default_auth(&entry(&["user", "API_KEY"], &["http"])), "Authorization: Bearer {{API_KEY}}");
+        assert_eq!(default_auth(&entry(&["user", "pass"], &["http"])), "Authorization: Bearer {{user}}");
+        // 默认认证头总能通过校验
+        for f in [&[][..], &["user", "token"][..], &["a"][..]] {
+            let e = entry(f, &["http"]);
+            let mut p = policy(&[]);
+            p.auth = default_auth(&e);
+            assert!(validate_relay_mode(&mut p, &e, true).is_ok(), "{f:?}");
+        }
     }
 }

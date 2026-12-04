@@ -202,6 +202,8 @@ pub const PAYLOAD_V5_MAGIC: &[u8; 5] = b"PMP5\0";
 pub const PAYLOAD_V6_MAGIC: &[u8; 5] = b"PMP6\0";
 /// v7 载荷的标记：比 v6 多了经客户端网络连接的 SSH 主机。
 pub const PAYLOAD_V7_MAGIC: &[u8; 5] = b"PMP7\0";
+/// v8 载荷的标记：比 v7 多了中继开关。
+pub const PAYLOAD_V8_MAGIC: &[u8; 5] = b"PMP8\0";
 
 /// v2 载荷的字段（借用，写入时不复制密钥）。
 #[derive(serde::Serialize)]
@@ -253,14 +255,42 @@ struct V6Ref<'a> {
     otp: &'a Vec<crate::otp::OtpAccount>,
 }
 
+/// v7 载荷的字段（借用）。
+#[derive(serde::Serialize)]
+struct V7Ref<'a> {
+    entries: &'a Vec<crate::model::Entry>,
+    pins: &'a Vec<crate::model::Pin>,
+    settings: &'a crate::model::Settings,
+    aliases: &'a Vec<crate::model::Alias>,
+    relay: &'a Vec<crate::relay::RelayPolicy>,
+    managed_certs: &'a Vec<crate::managed_cert::ManagedCert>,
+    otp: &'a Vec<crate::otp::OtpAccount>,
+    via_client: &'a Vec<crate::model::ViaClientHost>,
+}
+
 /// 序列化载荷并填充到 4 KiB 的整数倍（隐藏条目数量与长度）。
 /// 只写需要的最低版本，回滚到旧版本的程序仍能打开库：没有别名和策略时写 v2，有别名时写 v3，有中继策略时写 v4，有托管证书时写 v5，
-/// 有两步验证账户时写 v6，有经客户端网络连接的主机时写 v7。
+/// 有两步验证账户时写 v6，有经客户端网络连接的主机时写 v7，有中继开关（关闭或不限制路径）时写 v8。
 /// 别名让旧程序打不开库，而不是忽略别名、放开原地址；中继策略只有新程序会用，写 v4 只是因为 postcard 不能跳过未知字段。
 pub fn encode_payload(p: &Payload) -> Result<Zeroizing<Vec<u8>>, VaultError> {
     let bad = |_| VaultError::Corrupt("payload encode");
-    let (magic, body) = if !p.via_client.is_empty() {
-        (PAYLOAD_V7_MAGIC, postcard::to_allocvec(p).map_err(bad)?)
+    let (magic, body) = if !p.relay_switch.is_empty() {
+        (PAYLOAD_V8_MAGIC, postcard::to_allocvec(p).map_err(bad)?)
+    } else if !p.via_client.is_empty() {
+        (
+            PAYLOAD_V7_MAGIC,
+            postcard::to_allocvec(&V7Ref {
+                entries: &p.entries,
+                pins: &p.pins,
+                settings: &p.settings,
+                aliases: &p.aliases,
+                relay: &p.relay,
+                managed_certs: &p.managed_certs,
+                otp: &p.otp,
+                via_client: &p.via_client,
+            })
+            .map_err(bad)?,
+        )
     } else if !p.otp.is_empty() {
         (
             PAYLOAD_V6_MAGIC,
@@ -340,8 +370,11 @@ pub fn decode_payload(data: &[u8]) -> Result<Payload, VaultError> {
         return Err(VaultError::Corrupt("payload length"));
     }
     let body = &data[4..4 + len];
+    if let Some(v8) = body.strip_prefix(PAYLOAD_V8_MAGIC.as_slice()) {
+        return postcard::from_bytes(v8).map_err(|_| VaultError::Corrupt("payload decode"));
+    }
     if let Some(v7) = body.strip_prefix(PAYLOAD_V7_MAGIC.as_slice()) {
-        return postcard::from_bytes(v7).map_err(|_| VaultError::Corrupt("payload decode"));
+        return postcard::from_bytes::<crate::model::PayloadV7>(v7).map(Payload::from).map_err(|_| VaultError::Corrupt("payload decode"));
     }
     if let Some(v6) = body.strip_prefix(PAYLOAD_V6_MAGIC.as_slice()) {
         return postcard::from_bytes::<crate::model::PayloadV6>(v6).map(Payload::from).map_err(|_| VaultError::Corrupt("payload decode"));

@@ -225,6 +225,8 @@ details.help>summary+.field{margin-top:var(--s3)}
 .form:has(#f-kind option[value=password]:checked) :is(.k-fields,.k-ssh){display:none}
 .form:has(#f-kind option[value=ssh-key]:checked) .k-fields{display:none}
 .form:has(#f-kind option[value=fields]:checked) :is(.k-single,.k-ssh){display:none}
+/* 中继卡片标题行里的开关：一个按钮的小表单，不带表单的外边距 */
+.relay-switch{display:inline-flex;margin:0}
 /* 一两行的说明按内容自动长高（不支持 field-sizing 的浏览器按 rows 显示，可以拖大） */
 textarea.short{field-sizing:content;min-height:calc(2lh + 1rem + 2px);max-height:16rem}
 /* 条目编辑页的"保存/取消"：粘在窗口底部，滚到哪里都能保存；只在主表单范围内粘住，到中继策略卡片前就停下（那张卡片单独保存） */

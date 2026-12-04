@@ -27,7 +27,12 @@ fn alias_hides_the_real_address_from_agents() {
     assert!(o.status.success(), "{}", all(&o));
     let o = env.run(&["alias", "add", "billing", &real, "--note", "internal"]);
     assert!(o.status.success(), "{}", all(&o));
-    assert!(stdout(&env.run(&["alias", "list"])).contains(&real), "root 看得到真实地址");
+    // root 命令行也看不到真实地址（只在网页管理里显示）：add 与 list 只有别名和备注
+    let added = all(&o);
+    assert!(added.contains("alias://billing") && !added.contains(&hostport), "{added}");
+    let list = all(&env.run(&["alias", "list"]));
+    assert!(list.contains("alias://billing\tinternal"), "{list}");
+    assert!(!list.contains(&real) && !list.contains(&hostport) && !list.contains("https://"), "root 看不到真实地址：{list}");
 
     // lookup 只给别名的写法：没有条目名、地址、端口。
     let o = env.agent_cmd(&["lookup", "alias://billing"]).output().unwrap();

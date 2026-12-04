@@ -112,7 +112,7 @@ Agent 只从 MCP 了解 PassManager 的用法（服务器说明、工具描述�
   一次性路径令牌，只经 `GIT_CONFIG_*` 环境变量交给 git）和一个临时 agent 套接字（`SSH_AUTH_SOCK`），命令结束就都删除。
   令牌和私钥留在服务器上。MCP 的服务器说明里提到这种用法。
 - **`PassManager run --http <origin>`**（Agent 机器，Unix）：本机程序（OpenAI 兼容的 SDK、CLI、curl）经本机中继调用 HTTPS API；
-  服务器按凭据的中继策略（`passmanager relay set`）检查每个请求、加上凭据，把脱敏后的回答流式送回。见
+  服务器按凭据的中继策略（`passmanager relay set`，或条目编辑页上的中继开关，开关也可以不限制路径，只挡管理类路径）检查每个请求、加上凭据，把脱敏后的回答流式送回。见
   [docs/DEPLOY-LAN.zh-CN.md](docs/DEPLOY-LAN.zh-CN.md) §3.1.2。
 - **经客户端网络的 SSH**（按请求）：服务器连不到的主机，Agent 在用户明确同意后给 `ssh`、`scp` 带上 `via_client`
   （CLI 写 `--via-client`），由发起请求的客户端建立 TCP 连接并转发 SSH 加密后的字节，握手、主机密钥核对与登录仍在服务器上完成。

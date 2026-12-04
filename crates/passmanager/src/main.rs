@@ -637,6 +637,17 @@ enum RelayCmd {
         #[arg(long)]
         name: String,
     },
+    /// 打开中继：条目没有 http 用途时加上；没有策略时建一份不限制路径的（管理凭据或账号的路径仍然拒绝）
+    #[command(after_help = "示例：passmanager relay on openrouter　或　passmanager relay on alias://miniapi")]
+    On {
+        /// 条目名，或 alias://别名
+        name: String,
+    },
+    /// 关闭中继：策略保留，再打开时照旧生效
+    Off {
+        /// 条目名，或 alias://别名
+        name: String,
+    },
 }
 
 #[derive(clap::Args)]
@@ -682,13 +693,14 @@ impl RelaySetOpts {
             max_bytes_run: self.max_bytes_run,
             max_requests_day: self.max_requests_day,
             max_bytes_day: self.max_bytes_day,
+            ..Default::default()
         }
     }
 }
 
 #[derive(Subcommand)]
 enum AliasCmd {
-    /// 列出别名与真实地址
+    /// 列出别名与备注（真实地址只在网页管理里显示）
     List,
     /// 新增或替换：alias add billing https://api.example.com/v1
     Add {
@@ -828,6 +840,8 @@ fn run_cli() -> ExitCode {
         Some(Cmd::Relay(RelayCmd::List)) => server::relay_list(),
         Some(Cmd::Relay(RelayCmd::Set(o))) => server::relay_set(o.into_view()),
         Some(Cmd::Relay(RelayCmd::Remove { name })) => server::relay_remove(name),
+        Some(Cmd::Relay(RelayCmd::On { name })) => server::relay_switch(name, true),
+        Some(Cmd::Relay(RelayCmd::Off { name })) => server::relay_switch(name, false),
         Some(Cmd::Cert(CertCmd::Add(o))) => server::cert_add(o.into_view()),
         Some(Cmd::Cert(CertCmd::List)) => server::cert_list(),
         Some(Cmd::Cert(CertCmd::Remove { domain })) => server::cert_remove(domain),

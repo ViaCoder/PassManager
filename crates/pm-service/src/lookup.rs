@@ -147,6 +147,11 @@ fn http_how(e: &Entry, url_prefix: &str, named: bool) -> String {
 /// 别名的 origin 只列出相对别名基础路径的规则（真实路径不出现）。
 fn relay_how(payload: &Payload, e: &Entry, origin: &str, base: &str) -> String {
     let Some(p) = payload.relay(&e.name) else { return String::new() };
+    // 中继关着：不提它；不限制路径：只说哪些路径永远不放行
+    let (off, open) = payload.relay_switch(&e.name);
+    if off {
+        return String::new();
+    }
     let allow: Vec<String> = p
         .allow
         .iter()
@@ -156,14 +161,17 @@ fn relay_how(payload: &Payload, e: &Entry, origin: &str, base: &str) -> String {
             Some(format!("{m} {rel}"))
         })
         .collect();
-    if allow.is_empty() {
+    let allowed = if open {
+        "any method and path except credential, login, account and billing paths (keys, auth, token, billing, account ...)".to_string()
+    } else if allow.is_empty() {
         return String::new();
-    }
+    } else {
+        allow.join(", ")
+    };
     format!(
         ". A local program (SDK, CLI, curl) uses this credential through: passmanager run --http {origin} \
          --env-url <BASE_URL_VAR>=<path prefix> --env-key <API_KEY_VAR> <command> - the program gets a local URL and a dummy \
-         key, the server adds the credential; allowed: {}",
-        allow.join(", ")
+         key, the server adds the credential; allowed: {allowed}"
     )
 }
 
@@ -586,6 +594,19 @@ mod tests {
         let v = lookup(&p, "alias://billing", None).unwrap();
         assert!(v.how.contains("run --http alias://billing ") && v.how.contains("allowed: GET /models"), "{}", v.how);
         assert!(!v.how.contains("/v1/models") && !v.how.contains("/other/x") && !v.how.contains("api.example.com"), "{}", v.how);
+        // 不限制路径（规则可以为空）：说明除管理类路径外都放行
+        p.relay.retain(|x| x.entry != "plain");
+        p.relay.push(pol("plain", &[]));
+        p.set_relay_switch("plain", false, true);
+        let v = lookup(&p, "https://other.example.com/x", None).unwrap();
+        assert!(
+            v.how.contains("run --http https://other.example.com ") && v.how.contains("allowed: any method and path except"),
+            "{}",
+            v.how
+        );
+        // 关闭：不再提 run --http
+        p.set_relay_switch("plain", true, true);
+        assert!(!lookup(&p, "https://other.example.com/x", None).unwrap().how.contains("run --http"));
     }
 
     fn json(v: &LookupView) -> String {

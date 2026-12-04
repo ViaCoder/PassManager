@@ -19,7 +19,7 @@ pub use crate::format::{Header, VaultMode};
 pub use crate::managed_cert::ManagedCert;
 pub use crate::model::*;
 pub use crate::otp::OtpAccount;
-pub use crate::relay::{BodyRule, RelayPolicy};
+pub use crate::relay::{BodyRule, RelayPolicy, RelaySwitch};
 
 #[derive(Debug, Error)]
 pub enum VaultError {
@@ -557,6 +557,37 @@ mod tests {
         assert!(
             back.via_client_host("198.51.100.5:22") && !back.via_client_host("198.51.100.5:2222") && !back.via_client_host("198.51.100.5")
         );
+        // v7 的字节与 rc.33 写的完全相同（整个旧载荷结构），旧程序照常能打开。
+        let old7 = crate::model::PayloadV7 {
+            entries: p.entries.clone(),
+            pins: p.pins.clone(),
+            settings: p.settings.clone(),
+            aliases: p.aliases.clone(),
+            relay: p.relay.clone(),
+            managed_certs: p.managed_certs.clone(),
+            otp: p.otp.clone(),
+            via_client: p.via_client.clone(),
+        };
+        let b7 = postcard::to_allocvec(&old7).unwrap();
+        assert_eq!(&v7[9..9 + b7.len()], b7.as_slice());
+        // 有中继开关：写 v8，读回开关和其余字段；默认状态（开着、按规则）不留记录，库回到 v7。
+        p.set_relay_switch("x", true, false);
+        p.set_relay_switch("y", false, true);
+        let v8 = format::encode_payload(&p).unwrap();
+        assert_eq!(&v8[4..9], format::PAYLOAD_V8_MAGIC);
+        let back = format::decode_payload(&v8).unwrap();
+        assert_eq!(back.relay_switch, p.relay_switch);
+        assert_eq!(
+            (back.relay_switch("x"), back.relay_switch("y"), back.relay_switch("z")),
+            ((true, false), (false, true), (false, false))
+        );
+        assert_eq!((back.via_client.len(), back.otp.len(), back.relay.len()), (1, 1, 1));
+        p.rename_relay_switch("x", "x2");
+        assert_eq!((p.relay_switch("x"), p.relay_switch("x2")), ((false, false), (true, false)));
+        p.set_relay_switch("x2", false, false);
+        p.set_relay_switch("y", false, false);
+        assert!(p.relay_switch.is_empty());
+        assert_eq!(&format::encode_payload(&p).unwrap()[4..9], format::PAYLOAD_V7_MAGIC);
         // 主机去掉后回到 v6，rc.24 仍能打开。
         p.via_client.clear();
         assert_eq!(&format::encode_payload(&p).unwrap()[4..9], format::PAYLOAD_V6_MAGIC);

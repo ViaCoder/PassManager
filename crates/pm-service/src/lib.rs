@@ -618,6 +618,8 @@ impl Shared {
         let server = self.online.is_some();
         // 自动更新的应答是公开的发布程序：不做别名脱敏（扫描几十 MB 的 base64 既慢，又可能改坏程序）
         let is_update = matches!(req, Request::ClientUpdate { .. });
+        // root 命令行的 update 读出条目、合并域名后整条写回：这份应答不能脱敏，否则会把 alias:// 写进绑定（命令行不打印它）
+        let raw_for_root = matches!(session, Session::Root) && matches!(req, Request::Entries);
         let r = match session {
             Session::Agent if !req.is_usage() => Err(err("FORBIDDEN", "this operation is only available in the PassManager TUI")),
             Session::Admin { ready: false } if !matches!(req, Request::Status | Request::Security | Request::Lock) => {
@@ -695,8 +697,9 @@ impl Shared {
             Ok(v) => Response { ok: true, data: Some(v), code: None, message: None },
             Err(e) => Response::err(&e.code, e.message),
         };
-        // 给 Agent 的一切（结果与错误，包括上游错误里的 URL）都再过一遍别名脱敏：这是别名不泄露的最后一道关。
-        if matches!(session, Session::Agent) && !is_update {
+        // 给 Agent 与服务器上 root 命令行的一切（结果与错误，包括上游错误里的 URL）都再过一遍别名脱敏：这是别名不泄露的最后一道关。
+        // 真实地址只在网页管理里显示（用户要求 root 执行命令也不能打印它）。
+        if scrubbed_session(session) && !is_update && !raw_for_root {
             let redactor = self.inner.lock().await.redactor.clone();
             if redactor.has_aliases() {
                 if let Some(d) = resp.data.as_mut() {
@@ -891,7 +894,8 @@ impl Shared {
             Request::RelayPolicies => {
                 let inner = self.inner.lock().await;
                 let v = inner.vault.as_ref().ok_or_else(|| self.locked_err())?;
-                let mut list: Vec<RelayPolicyView> = v.payload.relay.iter().map(relay_view).collect();
+                let mut list: Vec<RelayPolicyView> =
+                    v.payload.relay.iter().map(|p| relay_view(p, v.payload.relay_switch(&p.entry))).collect();
                 list.sort_by(|a, b| a.entry.cmp(&b.entry));
                 ok(list)
             }
@@ -911,11 +915,15 @@ impl Shared {
                     max_requests_day: policy.max_requests_day,
                     max_bytes_day: policy.max_bytes_day,
                 };
+                let open = policy.open;
                 let mut view = None;
                 self.mutate(|v| {
                     let e = v.payload.entry(&p.entry).ok_or_else(|| err("UNKNOWN_CREDENTIAL", format!("条目 {} 不存在", p.entry)))?;
-                    pm_vault::relay::validate_relay(&mut p, e).map_err(|m| err("BAD_REQUEST", m))?;
-                    view = Some(relay_view(&p));
+                    pm_vault::relay::validate_relay_mode(&mut p, e, open).map_err(|m| err("BAD_REQUEST", m))?;
+                    // 开关只由 RelaySwitch 改：保存策略不会把关着的中继打开
+                    let (off, _) = v.payload.relay_switch(&p.entry);
+                    v.payload.set_relay_switch(&p.entry, off, open);
+                    view = Some(relay_view(&p, (off, open)));
                     v.payload.relay.retain(|x| x.entry != p.entry);
                     v.payload.relay.push(p);
                     Ok(())
@@ -932,11 +940,23 @@ impl Shared {
                     if v.payload.relay.len() == before {
                         return Err(err("UNKNOWN_CREDENTIAL", format!("条目 {entry} 没有中继策略")));
                     }
+                    v.payload.set_relay_switch(&entry, false, false);
                     Ok(())
                 })
                 .await?;
                 log(&format!("relay policy deleted: {entry}"));
                 ok("deleted")
+            }
+            Request::RelaySwitch { entry, on } => {
+                let mut view = None;
+                self.mutate(|v| {
+                    view = Some(relay_switch_apply(&mut v.payload, &entry, on)?);
+                    Ok(())
+                })
+                .await?;
+                let view = view.unwrap_or_default();
+                log(&format!("relay switch: entry={} on={} open={}", view.entry, !view.off, view.open));
+                ok(view)
             }
             Request::ManagedCerts => ok(managed::views(self).await),
             Request::PutManagedCert { cert } => {
@@ -1176,11 +1196,16 @@ impl Shared {
                     if let Some(pos) = v.payload.relay.iter().position(|p| p.entry == old.name) {
                         let mut pol = v.payload.relay[pos].clone();
                         pol.entry = e.name.clone();
-                        match pm_vault::relay::validate_relay(&mut pol, &e) {
-                            Ok(()) => v.payload.relay[pos] = pol,
+                        let (_, open) = v.payload.relay_switch(&old.name);
+                        match pm_vault::relay::validate_relay_mode(&mut pol, &e, open) {
+                            Ok(()) => {
+                                v.payload.relay[pos] = pol;
+                                v.payload.rename_relay_switch(&old.name, &e.name);
+                            }
                             Err(m) => {
                                 log(&format!("relay policy removed: {} ({m})", e.name));
                                 v.payload.relay.remove(pos);
+                                v.payload.set_relay_switch(&old.name, false, false);
                             }
                         }
                     }
@@ -1200,6 +1225,7 @@ impl Shared {
                     let alias = v.payload.alias_of(gone).map(|a| a.name.clone());
                     v.payload.entries.retain(|e| e.name != name);
                     v.payload.relay.retain(|p| p.entry != name);
+                    v.payload.set_relay_switch(&name, false, false);
                     // 别名随条目删除：网页上没有别的入口，留下它这台主机就再也解不开了。还有条目用它时保留。
                     let used = |p: &pm_vault::Payload, n: &str| p.entries.iter().any(|e| p.alias_of(e).is_some_and(|a| a.name == n));
                     if let Some(n) = alias.filter(|n| !used(&v.payload, n)) {
@@ -1869,8 +1895,79 @@ fn pin_kind_str(k: PinKind) -> &'static str {
     }
 }
 
-/// 中继策略给 root 看的样子（请求体规则写回 `json:键=值`）。
-fn relay_view(p: &pm_vault::RelayPolicy) -> RelayPolicyView {
+/// 中继开关：`on` 为真时打开（条目没有 http 用途时加上，没有策略时建一份不限制路径的），为假时关闭（策略保留）。
+/// `entry` 可以写条目名或 `alias://名称`。返回保存后的策略与状态。
+fn relay_switch_apply(payload: &mut pm_vault::Payload, entry: &str, on: bool) -> Result<RelayPolicyView, ApiErr> {
+    let name = relay_entry_name(payload, entry)?;
+    let idx =
+        payload.entries.iter().position(|e| e.name == name).ok_or_else(|| err("UNKNOWN_CREDENTIAL", format!("条目 {name} 不存在")))?;
+    let has_policy = payload.relay(&name).is_some();
+    let (_, open) = payload.relay_switch(&name);
+    if !on {
+        // 关闭：策略保留；没有策略时本来就没开，什么都不改
+        if has_policy {
+            payload.set_relay_switch(&name, true, open);
+        }
+    } else {
+        if payload.entries[idx].is_private_key() {
+            return Err(err("BAD_REQUEST", "SSH 私钥不能用作 HTTP 凭据"));
+        }
+        // 打开：条目没有 http 用途时加上
+        if !payload.entries[idx].allows(pm_vault::OP_HTTP) {
+            let e = &mut payload.entries[idx];
+            e.ops.push(pm_vault::OP_HTTP.to_string());
+            e.updated = pm_vault::now();
+        }
+        // 没有策略：建一份不限制路径的（默认认证头，不设上限）
+        let mut open = open;
+        if !has_policy {
+            let e = &payload.entries[idx];
+            let mut p = pm_vault::RelayPolicy {
+                entry: name.clone(),
+                allow: vec![],
+                auth: pm_vault::relay::default_auth(e),
+                require: vec![],
+                response_headers: vec![],
+                max_requests_run: 0,
+                max_bytes_run: 0,
+                max_requests_day: 0,
+                max_bytes_day: 0,
+            };
+            pm_vault::relay::validate_relay_mode(&mut p, e, true).map_err(|m| err("BAD_REQUEST", m))?;
+            payload.relay.push(p);
+            open = true;
+        }
+        payload.set_relay_switch(&name, false, open);
+    }
+    let state = payload.relay_switch(&name);
+    Ok(match payload.relay(&name) {
+        Some(p) => relay_view(p, state),
+        None => RelayPolicyView { entry: name, off: true, ..Default::default() },
+    })
+}
+
+/// `RelaySwitch` 的条目名：直接写条目名，或写 `alias://名称`。别名按中继选凭据的规则（这台主机上允许 http 的条目）
+/// 找，条目还没有 http 用途时退而找绑定在这台主机上的唯一条目。
+fn relay_entry_name(payload: &pm_vault::Payload, s: &str) -> Result<String, ApiErr> {
+    let s = s.trim();
+    let Some(alias) = s.strip_prefix(http::ALIAS_SCHEME) else {
+        return payload.entry(s).map(|e| e.name.clone()).ok_or_else(|| err("UNKNOWN_CREDENTIAL", format!("条目 {s} 不存在")));
+    };
+    let a = payload.alias(alias).ok_or_else(|| err("UNKNOWN_ALIAS", format!("没有别名 {alias}")))?;
+    let (host, port, _) = pm_vault::alias_parts(&a.url).ok_or_else(|| err("INTERNAL", "stored alias is not valid"))?;
+    if let Ok(e) = http::select_by_host(payload, &host, port, pm_vault::OP_HTTP) {
+        return Ok(e.name.clone());
+    }
+    let mut owners = payload.entries.iter().filter(|e| payload.alias_of(e).is_some_and(|x| x.name == alias));
+    match (owners.next(), owners.next()) {
+        (Some(e), None) => Ok(e.name.clone()),
+        (None, _) => Err(err("UNKNOWN_CREDENTIAL", format!("别名 {alias} 没有对应的条目"))),
+        _ => Err(err("BAD_REQUEST", format!("别名 {alias} 对应多个条目，请写条目名"))),
+    }
+}
+
+/// 中继策略给 root 看的样子（请求体规则写回 `json:键=值`），带上开关状态 `(off, open)`。
+fn relay_view(p: &pm_vault::RelayPolicy, (off, open): (bool, bool)) -> RelayPolicyView {
     RelayPolicyView {
         entry: p.entry.clone(),
         allow: p.allow.clone(),
@@ -1881,6 +1978,8 @@ fn relay_view(p: &pm_vault::RelayPolicy) -> RelayPolicyView {
         max_bytes_run: p.max_bytes_run,
         max_requests_day: p.max_requests_day,
         max_bytes_day: p.max_bytes_day,
+        off,
+        open,
     }
 }
 
@@ -2095,6 +2194,11 @@ fn nix_user(name: &str) -> Result<u32, ()> {
 pub static ROOT_PHASE_KEY: std::sync::Mutex<Option<Zeroizing<[u8; 32]>>> = std::sync::Mutex::new(None);
 
 // ---------------- 两步验证 ----------------
+
+/// 哪些会话的应答要做别名脱敏：Agent 与服务器上的 root 命令行；网页会话（手动查看真实地址的地方）与本机 TUI 不做。
+fn scrubbed_session(session: &Session) -> bool {
+    matches!(session, Session::Agent | Session::Root)
+}
 
 /// 只有网页会话（root 一次性链接登录）能用两步验证。
 fn otp_session_ok(session: &Session) -> bool {
@@ -2345,6 +2449,112 @@ mod tests {
 }
 
 #[cfg(test)]
+mod relay_switch_tests {
+    use super::*;
+    use zeroize::Zeroizing;
+
+    fn entry(name: &str, secret: &str, domain: &str, ops: &[&str]) -> pm_vault::Entry {
+        pm_vault::Entry {
+            name: name.into(),
+            secret: Zeroizing::new(secret.into()),
+            domains: vec![domain.into()],
+            note: String::new(),
+            self_signed: false,
+            auto_accept_host_key: false,
+            created: 0,
+            updated: 0,
+            fields: vec![],
+            host_keys: vec![],
+            ops: ops.iter().map(|o| o.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn switch_on_without_policy_opens_all_paths() {
+        let mut p = pm_vault::Payload { entries: vec![entry("mini", "sk-test-value", "api.example.com", &["git"])], ..Default::default() };
+        let v = relay_switch_apply(&mut p, "mini", true).unwrap();
+        // 加上 http 用途，建一份不限制路径、没有规则与上限的策略
+        assert!(p.entries[0].allows(pm_vault::OP_HTTP) && p.entries[0].allows("git"));
+        assert_eq!((v.off, v.open, v.allow.len(), v.auth.as_str()), (false, true, 0, "authorization: Bearer {{secret}}"), "校验后头名小写");
+        assert_eq!((p.relay.len(), p.relay_switch("mini")), (1, (false, true)));
+        // 关闭：策略保留；再打开：照旧不限制路径
+        let v = relay_switch_apply(&mut p, "mini", false).unwrap();
+        assert_eq!((v.off, v.open, p.relay.len()), (true, true, 1));
+        let v = relay_switch_apply(&mut p, "mini", true).unwrap();
+        assert_eq!((v.off, v.open, p.relay.len(), p.entries[0].ops.iter().filter(|o| *o == "http").count()), (false, true, 1, 1));
+    }
+
+    #[test]
+    fn switch_keeps_existing_rules() {
+        let mut p = pm_vault::Payload { entries: vec![entry("or", "sk-test-value", "api.example.com", &["http"])], ..Default::default() };
+        p.relay.push(pm_vault::RelayPolicy {
+            entry: "or".into(),
+            allow: vec!["POST /v1/chat".into()],
+            auth: "x-api-key: {{secret}}".into(),
+            require: vec![],
+            response_headers: vec![],
+            max_requests_run: 0,
+            max_bytes_run: 0,
+            max_requests_day: 9,
+            max_bytes_day: 0,
+        });
+        let v = relay_switch_apply(&mut p, "or", false).unwrap();
+        assert_eq!((v.off, v.open, v.allow.clone(), v.max_requests_day), (true, false, vec!["POST /v1/chat".to_string()], 9));
+        // 打开后回到按规则放行，开关记录删掉（库可以写回低版本）
+        let v = relay_switch_apply(&mut p, "or", true).unwrap();
+        assert_eq!((v.off, v.open, v.auth.as_str()), (false, false, "x-api-key: {{secret}}"));
+        assert!(p.relay_switch.is_empty());
+    }
+
+    #[test]
+    fn switch_off_without_policy_and_refusals() {
+        let mut p = pm_vault::Payload {
+            entries: vec![
+                entry("plain", "sk-test-value", "a.example.com", &["http"]),
+                entry(
+                    "key",
+                    &format!("-----BEGIN {k}-----\nAAAA\n-----END {k}-----", k = "OPENSSH PRIVATE KEY"),
+                    "b.example.com",
+                    &["ssh"],
+                ),
+            ],
+            ..Default::default()
+        };
+        // 没有策略时关闭：什么都不改
+        let v = relay_switch_apply(&mut p, "plain", false).unwrap();
+        assert!(v.off && p.relay.is_empty() && p.relay_switch.is_empty());
+        // 私钥不能打开，库不变；不存在的条目报错
+        assert_eq!(relay_switch_apply(&mut p, "key", true).unwrap_err().code, "BAD_REQUEST");
+        assert!(p.relay.is_empty() && !p.entries[1].allows(pm_vault::OP_HTTP));
+        assert_eq!(relay_switch_apply(&mut p, "nope", true).unwrap_err().code, "UNKNOWN_CREDENTIAL");
+    }
+
+    #[test]
+    fn switch_accepts_alias_names() {
+        let mut p = pm_vault::Payload { entries: vec![entry("e1", "sk-test-value", "api.example.com", &["git"])], ..Default::default() };
+        p.aliases.push(pm_vault::Alias { name: "mini".into(), url: "https://api.example.com".into(), note: String::new() });
+        // 条目还没有 http：按绑定在这台主机上的唯一条目找到它
+        assert_eq!(relay_entry_name(&p, "alias://mini").unwrap(), "e1");
+        let v = relay_switch_apply(&mut p, "alias://mini", true).unwrap();
+        assert_eq!((v.entry.as_str(), v.open), ("e1", true));
+        // 有 http 之后按中继选凭据的规则找到同一个条目
+        assert_eq!(relay_entry_name(&p, "alias://mini").unwrap(), "e1");
+        assert_eq!(relay_entry_name(&p, "alias://none").unwrap_err().code, "UNKNOWN_ALIAS");
+        // 两个都没有 http 的条目绑定同一台主机：要求写条目名
+        let mut q = pm_vault::Payload {
+            entries: vec![
+                entry("a", "sk-test-value", "api.example.com", &["git"]),
+                entry("b", "sk-test-value", "api.example.com", &["ssh"]),
+            ],
+            aliases: p.aliases.clone(),
+            ..Default::default()
+        };
+        assert_eq!(relay_switch_apply(&mut q, "alias://mini", true).unwrap_err().code, "BAD_REQUEST");
+        assert!(q.relay.is_empty());
+    }
+}
+
+#[cfg(test)]
 mod otp_tests {
     use super::*;
 
@@ -2369,6 +2579,13 @@ mod otp_tests {
             assert!(r.is_otp() && !r.is_usage(), "{r:?}");
         }
         assert!(!Request::ShowEntry { name: "a".into() }.is_otp());
+    }
+
+    #[test]
+    fn alias_addresses_scrubbed_for_agent_and_root() {
+        // Agent 与服务器上的 root 命令行看不到别名的真实地址；网页管理（手动查看的地方）与本机 TUI 照常
+        assert!(scrubbed_session(&Session::Agent) && scrubbed_session(&Session::Root));
+        assert!(!scrubbed_session(&Session::Web) && !scrubbed_session(&Session::Admin { ready: true }));
     }
 
     #[test]

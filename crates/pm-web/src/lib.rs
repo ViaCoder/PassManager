@@ -459,6 +459,7 @@ pub fn router(st: St) -> Router {
         .route("/entries/{name}/show", post(entry_show))
         .route("/entries/{name}/relay", post(relay_save))
         .route("/entries/{name}/relay/delete", post(relay_delete))
+        .route("/entries/{name}/relay/switch", post(relay_switch))
         .route("/otp", get(otp::list))
         .route("/otp/import", get(otp::import_page).post(otp::import).layer(axum::extract::DefaultBodyLimit::max(otp::IMPORT_LIMIT)))
         // 账户放在 /otp/a/ 下：账户名叫 import 也不会和导入页冲突
@@ -795,6 +796,8 @@ fn done_text(code: Option<&str>) -> Option<&'static str> {
         "deleted" => "已删除。",
         "relay-saved" => "中继策略已保存。",
         "relay-deleted" => "中继策略已删除，这个凭据不能再经 passmanager run --http 使用。",
+        "relay-on" => "中继已打开。没有写允许的请求时不限制路径，管理凭据或账号的路径仍然拒绝。",
+        "relay-off" => "中继已关闭，策略保留，再打开时照旧生效。",
         "renamed" => "已改名。",
         "revoked" => "令牌已吊销，立即失效。",
         "cancelled" => "注册码已作废。",
@@ -994,8 +997,14 @@ async fn entries(State(st): State<St>, h: HeaderMap, conn: Option<Extension<Conn
         Ok(list) => {
             // 有中继策略的条目在列表里标出来，并列出允许的模型（没有模型限制时为空表）
             let relays = call::<Vec<RelayPolicyView>>(&st, Req::RelayPolicies).await.unwrap_or_default();
-            let relays: std::collections::BTreeMap<String, Vec<String>> =
-                relays.iter().map(|p| (p.entry.clone(), relay_form_of(Some(p)).models.lines().map(String::from).collect())).collect();
+            // 列表里的中继标记：允许的模型、是否关闭、是否不限制路径
+            let relays: std::collections::BTreeMap<String, Value> = relays
+                .iter()
+                .map(|p| {
+                    let models: Vec<String> = relay_form_of(Some(p)).models.lines().map(String::from).collect();
+                    (p.entry.clone(), context! { models, off => p.off, open => p.open })
+                })
+                .collect();
             page(&st, &c, "entries.html", context! { entries => sv(&list), relays => sv(relays), ..flash_ctx(&q) })
         }
         Err(e) => page(&st, &c, "entries.html", context! { entries => sv(Vec::<EntryView>::new()), ..err_flash(&e) }),
@@ -1226,8 +1235,10 @@ async fn edit_page(
         .iter()
         .map(|n| shown.as_ref().and_then(|s| s.fields.iter().find(|(k, _)| k == n)).map(|(_, v)| v.clone()).unwrap_or_default())
         .collect();
-    // 中继策略只对 HTTP 用途有意义：没勾 HTTP 的条目不显示这张卡片
-    let relay_shown = e.ops.iter().any(|o| o == "http");
+    // 中继卡片：SSH 私钥之外的条目都显示，开关不管有没有配置过都能用（打开时服务端会加上 HTTP 用途）；
+    // 策略表单只在条目允许 HTTP 或已经有策略时显示
+    let relay_shown = !e.private_key;
+    let relay_http = e.ops.iter().any(|o| o == "http");
     let (relay, relay_error) = match relay {
         Some((form, message)) => (form, Some(message)),
         None => {
@@ -1241,7 +1252,7 @@ async fn edit_page(
         "entry_form.html",
         context! {
             form => sv(form), original => e.name, public_key => e.public_key, shown => shown.is_some(), shown_secret, shown_values,
-            relay => sv(relay), relay_shown, relay_error, ..flash
+            relay => sv(relay), relay_shown, relay_http, relay_error, ..flash
         },
     )
 }
@@ -1258,6 +1269,10 @@ const MODEL_RULE: &str = "json:model=";
 struct RelayForm {
     /// 这个条目已经有策略（显示"删除策略"）。
     exists: bool,
+    /// 中继已关闭（策略保留）。
+    off: bool,
+    /// 不限制路径（"允许的请求"留空）。
+    open: bool,
     /// 允许的请求，每行"方法 路径"。
     allow: String,
     /// 允许的模型，每行一个（对应 json:model=…）。
@@ -1285,6 +1300,8 @@ fn relay_form_of(p: Option<&RelayPolicyView>) -> RelayForm {
     let other: Vec<&str> = p.require.iter().filter(|r| !r.starts_with(MODEL_RULE)).map(String::as_str).collect();
     RelayForm {
         exists: true,
+        off: p.off,
+        open: p.open,
         allow: p.allow.join("\n"),
         models: models.join("\n"),
         require: other.join("\n"),
@@ -1302,6 +1319,8 @@ fn relay_form_from(f: &HashMap<String, String>) -> RelayForm {
     let field = |k: &str| f.get(k).cloned().unwrap_or_default();
     RelayForm {
         exists: field("exists") == "1",
+        off: field("off") == "1",
+        open: form_lines(&field("allow")).is_empty(),
         allow: field("allow"),
         models: field("models"),
         require: field("require"),
@@ -1321,10 +1340,9 @@ fn form_lines(s: &str) -> Vec<String> {
 
 /// 表单变成要保存的策略。这里只查表单写法（行的格式、数字）；路径、方法、认证头等的规则由服务端 validate_relay 检查。
 fn relay_policy_of(entry: &str, form: &RelayForm) -> Result<RelayPolicyView, String> {
+    // "允许的请求"留空表示不限制路径（服务端仍然拒绝管理凭据或账号的路径）
     let allow = form_lines(&form.allow);
-    if allow.is_empty() {
-        return Err("至少写一条允许的请求，每行一条，例如 POST /api/v1/chat/completions。".into());
-    }
+    let open = allow.is_empty();
     // 每个模型一条 json:model 规则；服务端把同一个键的多个值合并成"其中之一即可"
     let mut require: Vec<String> = form_lines(&form.models).into_iter().map(|m| format!("{MODEL_RULE}{m}")).collect();
     for rule in form_lines(&form.require) {
@@ -1352,6 +1370,8 @@ fn relay_policy_of(entry: &str, form: &RelayForm) -> Result<RelayPolicyView, Str
         max_bytes_run: number("每次运行的字节数", &form.max_bytes_run)?,
         max_requests_day: number("每 24 小时的请求数", &form.max_requests_day)?,
         max_bytes_day: number("每 24 小时的字节数", &form.max_bytes_day)?,
+        off: false,
+        open,
     })
 }
 
@@ -1375,6 +1395,25 @@ async fn relay_save(
     match call::<RelayPolicyView>(&st, Req::PutRelayPolicy { policy }).await {
         Ok(_) => done(&format!("/entries/{}/edit", urlenc(&name)), "relay-saved"),
         Err(e) => relay_error(&st, &c, &name, form, err_text(&e)).await,
+    }
+}
+
+/// 打开或关闭中继（不管有没有配置过策略），回到编辑页。打开时没有策略就由服务端建一份不限制路径的。
+async fn relay_switch(
+    State(st): State<St>,
+    h: HeaderMap,
+    conn: Option<Extension<ConnInfo>>,
+    Path(name): Path<String>,
+    Form(f): Form<HashMap<String, String>>,
+) -> Response {
+    let c = match require_post(&st, &h, &conn, &f) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    let on = f.get("on").map(String::as_str) == Some("1");
+    match call::<RelayPolicyView>(&st, Req::RelaySwitch { entry: name.clone(), on }).await {
+        Ok(_) => done(&format!("/entries/{}/edit", urlenc(&name)), if on { "relay-on" } else { "relay-off" }),
+        Err(e) => message(&st, Some(&c), StatusCode::BAD_REQUEST, "无法切换中继", &err_text(&e)),
     }
 }
 

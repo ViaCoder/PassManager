@@ -125,21 +125,30 @@
   </div>
 </form>
 {% if original and relay_shown %}
-{# 中继策略：独立的表单（不能嵌在上面的条目表单里），保存时整条替换这个条目的策略 #}
+{# 中继策略：独立的表单（不能嵌在上面的条目表单里），保存时整条替换这个条目的策略；开关是另一个小表单，不管有没有配置过都能用 #}
 <section class="card" id="relay">
   <div class="card-head">
     <h2 class="card-title">{{ icon("shield") }}中继策略</h2>
-    {% if relay.exists %}<span class="badge ok">{{ icon("check") }}已启用</span>{% else %}<span class="badge neutral">未设置</span>{% endif %}
+    {% if not relay.exists %}<span class="badge neutral">未设置</span>
+    {% elif relay.off %}<span class="badge neutral">已关闭</span>
+    {% else %}<span class="badge ok">{{ icon("check") }}已启用</span>{% if relay.open %} <span class="badge info">不限制路径</span>{% endif %}{% endif %}
+    <form method="post" action="/entries/{{ original | urlencode }}/relay/switch" class="relay-switch">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      {% if relay.exists and not relay.off %}<input type="hidden" name="on" value="0"><button class="secondary">{{ icon("x") }}关闭中继</button>
+      {% else %}<input type="hidden" name="on" value="1"><button>{{ icon("check") }}打开中继</button>{% endif %}
+    </form>
   </div>
-  <p class="hint">本机程序经 <code>passmanager run --http</code> 使用这个凭据时，服务器只放行这里允许的请求；没有策略时不能这样使用。</p>
+  <p class="hint">本机程序经 <code>passmanager run --http</code> 使用这个凭据时，服务器只放行这里允许的请求。{% if not relay.exists %}打开中继会{% if not relay_http %}给条目加上 HTTP 用途，并{% endif %}建一份不限制路径的策略，之后可以再写规则收窄。{% elif relay.off %}现在关着，下面的策略保留，打开后照旧生效。{% endif %}</p>
   {% if relay_error %}<p class="hint err" role="alert">{{ icon("warning") }}{{ relay_error }}</p>{% endif %}
+  {% if relay.exists or relay_http %}
   <form method="post" action="/entries/{{ original | urlencode }}/relay" class="form" autocomplete="off">
     <input type="hidden" name="csrf" value="{{ csrf }}">
     <input type="hidden" name="exists" value="{% if relay.exists %}1{% endif %}">
+    <input type="hidden" name="off" value="{% if relay.off %}1{% endif %}">
     <div class="field">
-      <label for="r-allow">允许的请求 <span class="opt">每行一条：方法 路径</span></label>
+      <label for="r-allow">允许的请求 <span class="opt">每行一条：方法 路径；留空表示不限制路径</span></label>
       <textarea id="r-allow" name="allow" rows="3" spellcheck="false" aria-describedby="h-allow" placeholder="POST /api/v1/chat/completions&#10;GET /api/v1/models">{{ relay.allow }}</textarea>
-      <p class="hint" id="h-allow">路径精确匹配；以 <code>/*</code> 结尾表示这个前缀下的任意路径。管理凭据或账号的路径（keys、auth、token、billing、account 等）永远不放行。</p>
+      <p class="hint" id="h-allow">路径精确匹配；以 <code>/*</code> 结尾表示这个前缀下的任意路径；留空时任意方法和路径都放行。管理凭据或账号的路径（keys、auth、token、billing、account 等）永远不放行。</p>
     </div>
     <div class="field">
       <label for="r-models">允许的模型 <span class="opt">每行一个；留空表示不限模型</span></label>
@@ -171,6 +180,7 @@
       <button>{{ icon("check") }}保存策略</button>
     </div>
   </form>
+  {% endif %}
   {% if relay.exists %}
   <details class="confirm">
     <summary class="btn danger-outline">{{ icon("trash") }}删除策略</summary>

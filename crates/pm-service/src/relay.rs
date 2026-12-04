@@ -249,13 +249,14 @@ pub fn parse_origin(payload: &Payload, origin: &str) -> Result<(String, String, 
     Ok((label, host, port, String::new()))
 }
 
-/// 这台主机的凭据与它的策略。没有策略时说明怎么办（不说条目名：别名的主机名可能就是条目名）。
+/// 这台主机的凭据、它的策略，以及是否不限制路径。没有策略或中继已关闭时说明怎么办（不说条目名：别名的主机名可能就是条目名）。
+/// 打开运行与每个请求都经过这里：网页上关掉中继后，已经打开的运行在下一个请求就停下。
 fn entry_and_policy<'a>(
     payload: &'a Payload,
     host: &str,
     port: u16,
     label: &str,
-) -> Result<(&'a pm_vault::Entry, &'a RelayPolicy), ApiErr> {
+) -> Result<(&'a pm_vault::Entry, &'a RelayPolicy, bool), ApiErr> {
     let e = http::select_by_host(payload, host, port, OP_HTTP)
         .map_err(|e| if e.code == "NO_CREDENTIAL" { err("NO_CREDENTIAL", format!("no stored credential for {label}")) } else { e })?;
     let p = payload.relay(&e.name).ok_or_else(|| {
@@ -264,13 +265,20 @@ fn entry_and_policy<'a>(
             format!("the credential for {label} has no relay policy, so it cannot be used through passmanager run --http"),
         )
     })?;
-    Ok((e, p))
+    let (off, open) = payload.relay_switch(&e.name);
+    if off {
+        return Err(err(
+            "RELAY_OFF",
+            format!("the relay for {label} is switched off; ask the user to switch it on in the PassManager web UI"),
+        ));
+    }
+    Ok((e, p, open))
 }
 
 /// `RelayOpen`：检查 origin、凭据与策略，以及客户端的规则；返回要登记的运行。
 pub fn open(payload: &Payload, origin: &str, max_requests: u64, max_bytes: u64, require: &[String]) -> Result<Run, ApiErr> {
     let (label, host, port, base_path) = parse_origin(payload, origin)?;
-    let (e, _) = entry_and_policy(payload, &host, port, &label)?;
+    let (e, _, _) = entry_and_policy(payload, &host, port, &label)?;
     let mut rules = Vec::new();
     for r in require {
         rules.push(policy::parse_require(r).map_err(|m| err("BAD_REQUEST", m))?);
@@ -309,6 +317,8 @@ pub struct Plan {
     pub rules: Vec<Vec<BodyRule>>,
     pub response_headers: Vec<String>,
     pub policy: RelayPolicy,
+    /// 中继开关设成了不限制路径（重定向的目标同样只做固定的检查）。
+    pub open: bool,
     pub base_path: String,
     pub self_signed: bool,
     pub expected_pin: Option<String>,
@@ -379,11 +389,11 @@ pub fn prepare(
     } else {
         format!("{base_path}{path}")
     };
-    let (e, pol) = entry_and_policy(payload, &host, port, &label)?;
+    let (e, pol, open) = entry_and_policy(payload, &host, port, &label)?;
     if e.name != entry {
         return Err(err("UNKNOWN_RUN", "the credential for this origin changed; start the command again"));
     }
-    policy::path_allowed(pol, &method, &full)
+    policy::path_allowed_mode(pol, open, &method, &full)
         .map_err(|_| err("FORBIDDEN", format!("{method} {} is not allowed by the relay policy of {label}", last_segment(&full))))?;
     let (auth_name, template, ph) = policy::parse_auth(&pol.auth).map_err(|m| err("INTERNAL", m))?;
     // 多行的值每次随机取一行
@@ -429,6 +439,7 @@ pub fn prepare(
         rules,
         response_headers,
         policy: pol.clone(),
+        open,
         base_path,
         self_signed: e.self_signed,
         expected_pin,
@@ -588,7 +599,7 @@ fn redirect_target(p: &Plan, method: &str, current: &str, location: &str) -> Res
     }
     let path = u.path();
     let inside = p.base_path.is_empty() || path == p.base_path || path.starts_with(&format!("{}/", p.base_path));
-    if !inside || policy::path_allowed(&p.policy, method, path).is_err() {
+    if !inside || policy::path_allowed_mode(&p.policy, p.open, method, path).is_err() {
         return Err("the upstream redirected to a path outside the relay policy; not followed".into());
     }
     Ok(match u.query().map(strip_key_params) {
@@ -1040,6 +1051,37 @@ mod tests {
         assert!(redirect_target(&plan, "GET", "/a", "https://api.example.com:8443/api/v1/models").is_err());
         assert!(redirect_target(&plan, "GET", "/a", "/api/v1/keys").is_err());
         assert!(redirect_target(&plan, "POST", "/a", "/api/v1/models").is_err(), "方法不在策略之内");
+    }
+
+    #[test]
+    fn switch_off_stops_runs_and_open_skips_rules() {
+        let mut p = payload();
+        let runs = Arc::new(Mutex::new(Runs::default()));
+        let run = open(&p, "https://api.example.com", 0, 0, &[]).unwrap();
+        let id = runs.lock().unwrap().insert(run).unwrap();
+        let red = Arc::new(Redactor::empty());
+        assert!(prepare(&p, &runs, &id, "GET", "/api/v1/models", &[], red.clone()).is_ok());
+        // 关闭：新运行打不开，已经打开的运行下一个请求就被拒；策略本身还在
+        p.set_relay_switch("or", true, false);
+        assert_eq!(open(&p, "https://api.example.com", 0, 0, &[]).err().unwrap().code, "RELAY_OFF");
+        assert_eq!(prepare(&p, &runs, &id, "GET", "/api/v1/models", &[], red.clone()).err().unwrap().code, "RELAY_OFF");
+        assert_eq!(p.relay.len(), 1);
+        // 不限制路径：规则之外的普通路径与方法也放行，管理接口、编码绕过、不支持的方法仍然拒绝
+        p.set_relay_switch("or", false, true);
+        p.relay[0].allow.clear();
+        let plan = prepare(&p, &runs, &id, "DELETE", "/anything/else?key=dummy", &[], red.clone()).unwrap();
+        assert_eq!((plan.path.as_str(), plan.open), ("/anything/else", true));
+        assert_eq!(plan.auth_value.as_str(), "Bearer sk-or-secret-value");
+        for (m, path) in [("POST", "/api/v1/keys"), ("GET", "/a/../keys"), ("GET", "/a%2Fb"), ("CONNECT", "/x"), ("GET", "/v1/billing")] {
+            assert_eq!(prepare(&p, &runs, &id, m, path, &[], red.clone()).err().unwrap().code, "FORBIDDEN", "{m} {path}");
+        }
+        // 重定向同样只做固定的检查：同源的普通路径跟随，管理接口与别的主机不跟随
+        assert_eq!(redirect_target(&plan, "GET", "/a", "/b/c").unwrap(), "/b/c");
+        assert!(redirect_target(&plan, "GET", "/a", "/api/v1/keys").is_err());
+        assert!(redirect_target(&plan, "GET", "/a", "https://evil.example.net/b").is_err());
+        // 策略里的请求体规则与上限在不限制路径时照常生效
+        assert_eq!(plan.rules.len(), 1);
+        assert_eq!(plan.meter.lim.requests_day, 50);
     }
 
     #[test]

@@ -423,6 +423,7 @@ impl From<PayloadV2> for Payload {
             managed_certs: Vec::new(),
             otp: Vec::new(),
             via_client: Vec::new(),
+            relay_switch: Vec::new(),
         }
     }
 }
@@ -447,6 +448,7 @@ impl From<PayloadV3> for Payload {
             managed_certs: Vec::new(),
             otp: Vec::new(),
             via_client: Vec::new(),
+            relay_switch: Vec::new(),
         }
     }
 }
@@ -472,6 +474,7 @@ impl From<PayloadV4> for Payload {
             managed_certs: Vec::new(),
             otp: Vec::new(),
             via_client: Vec::new(),
+            relay_switch: Vec::new(),
         }
     }
 }
@@ -498,6 +501,7 @@ impl From<PayloadV5> for Payload {
             managed_certs: p.managed_certs,
             otp: Vec::new(),
             via_client: Vec::new(),
+            relay_switch: Vec::new(),
         }
     }
 }
@@ -527,6 +531,7 @@ impl From<PayloadV1> for Payload {
             managed_certs: Vec::new(),
             otp: Vec::new(),
             via_client: Vec::new(),
+            relay_switch: Vec::new(),
         }
     }
 }
@@ -546,6 +551,37 @@ pub struct Payload {
     pub otp: Vec<crate::otp::OtpAccount>,
     /// 经客户端网络连接的 SSH 主机。v7 新增（rc.26）；rc.27 起不再使用，只为读写 rc.26 的库保留。
     pub via_client: Vec<ViaClientHost>,
+    /// 中继开关（每个条目最多一行，只记关闭或不限制路径）。v8 新增（rc.34）。
+    pub relay_switch: Vec<crate::relay::RelaySwitch>,
+}
+
+/// v7 载荷（0.3.11-rc.26 起，有经客户端连接的主机时写入），只用于读取：比 v8 少了中继开关。
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct PayloadV7 {
+    pub entries: Vec<Entry>,
+    pub pins: Vec<Pin>,
+    pub settings: Settings,
+    pub aliases: Vec<Alias>,
+    pub relay: Vec<crate::relay::RelayPolicy>,
+    pub managed_certs: Vec<crate::managed_cert::ManagedCert>,
+    pub otp: Vec<crate::otp::OtpAccount>,
+    pub via_client: Vec<ViaClientHost>,
+}
+
+impl From<PayloadV7> for Payload {
+    fn from(p: PayloadV7) -> Self {
+        Self {
+            entries: p.entries,
+            pins: p.pins,
+            settings: p.settings,
+            aliases: p.aliases,
+            relay: p.relay,
+            managed_certs: p.managed_certs,
+            otp: p.otp,
+            via_client: p.via_client,
+            relay_switch: Vec::new(),
+        }
+    }
 }
 
 /// 一台经客户端网络连接的 SSH 主机：服务器请发起请求的客户端替它建立 TCP 连接，
@@ -581,6 +617,7 @@ impl From<PayloadV6> for Payload {
             managed_certs: p.managed_certs,
             otp: p.otp,
             via_client: Vec::new(),
+            relay_switch: Vec::new(),
         }
     }
 }
@@ -594,6 +631,26 @@ impl Payload {
     /// 条目的中继策略。
     pub fn relay(&self, entry: &str) -> Option<&crate::relay::RelayPolicy> {
         self.relay.iter().find(|p| p.entry == entry)
+    }
+
+    /// 条目的中继开关 `(off, open)`；没有记录时是 `(false, false)`（有策略就按规则放行）。
+    pub fn relay_switch(&self, entry: &str) -> (bool, bool) {
+        self.relay_switch.iter().find(|s| s.entry == entry).map(|s| (s.off, s.open)).unwrap_or((false, false))
+    }
+
+    /// 设置条目的中继开关：与默认相同（开着且按规则）时删掉这一行，库就照旧写成低版本。
+    pub fn set_relay_switch(&mut self, entry: &str, off: bool, open: bool) {
+        self.relay_switch.retain(|s| s.entry != entry);
+        if off || open {
+            self.relay_switch.push(crate::relay::RelaySwitch { entry: entry.to_string(), off, open });
+        }
+    }
+
+    /// 条目改名时把中继开关一起改名。
+    pub fn rename_relay_switch(&mut self, old: &str, new: &str) {
+        for s in self.relay_switch.iter_mut().filter(|s| s.entry == old) {
+            s.entry = new.to_string();
+        }
     }
 
     /// 某域名的托管证书配置。

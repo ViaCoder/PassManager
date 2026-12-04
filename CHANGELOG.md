@@ -4,6 +4,31 @@ English | [简体中文](CHANGELOG.zh-CN.md)
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.3.11-rc.34] - 2026-12-04
+
+### Added
+
+- **A relay on/off switch on the entry edit page, whether or not a policy was ever configured.** "打开中继" on an entry
+  with no policy adds the HTTP use if needed and creates a policy with no path limits: any method and path on the
+  entry's own domains is relayed, while credential, login, account and billing paths, encoded tricks and unsupported
+  methods are still refused. "关闭中继" keeps the policy; switching on again restores it, and a run that is already open
+  stops at its next request. Leaving "允许的请求" empty when saving a policy also means no path limits. The entries list
+  shows the state, lookup tells agents about an open relay, and root can do the same with
+  `passmanager relay on|off <entry or alias://name>`.
+
+### Changed
+
+- **Root on the server no longer sees alias addresses.** Everything the service returns to root commands goes through
+  the same alias scrubbing as agent results, and `passmanager alias list` / `alias add` print only the alias name and
+  note. The real address is shown only in the web UI.
+- pin-project-lite 0.2.17 → 0.2.19: every earlier 0.2.x release was yanked from crates.io (no advisory).
+
+### Compatibility
+
+- The vault payload is written as v8 only while some entry has its relay switched off or open; otherwise the earlier
+  version is written as before. A v8 vault cannot be opened by rc.33 or older, so keep a backup before rolling back.
+  An open policy has no allow rules, so an older program reading it relays nothing.
+
 ## [0.3.11-rc.33] - 2026-11-30
 
 ### Changed

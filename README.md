@@ -118,8 +118,9 @@ What else 0.2.0 adds on top of `http` / `ssh` / `scp`:
   (random port, one-time path token, handed to git only through `GIT_CONFIG_*` environment variables) and a temporary agent
   socket (`SSH_AUTH_SOCK`), and removes both when the command exits. Tokens and keys stay on the server. The MCP server instructions mention it.
 - **`PassManager run --http <origin>`** (agent machine, Unix): local programs (OpenAI-compatible SDKs, CLIs, curl) call an HTTPS
-  API through a loopback relay; the server checks each request against the credential's relay policy (`passmanager relay set`),
-  adds the credential and streams back a redacted answer. See [docs/DEPLOY-LAN.md](docs/DEPLOY-LAN.md) §3.1.2.
+  API through a loopback relay; the server checks each request against the credential's relay policy (`passmanager relay set`,
+  or the on/off switch on the entry edit page, which can also relay any non-management path), adds the credential and
+  streams back a redacted answer. See [docs/DEPLOY-LAN.md](docs/DEPLOY-LAN.md) §3.1.2.
 - **SSH through the client's network** (on request): for a host the server cannot reach, an agent that has the user's explicit
   OK sets `via_client` on `ssh` / `scp` (CLI `--via-client`). The requesting client makes the TCP connection and relays SSH's
   encrypted bytes; the handshake, host key check and login still run on the server. Without it the server always connects

@@ -281,9 +281,39 @@ impl Backend for Mock {
                         return Resp::err("UNKNOWN_CREDENTIAL", "条目不存在");
                     }
                     let mut l = self.relays.lock().unwrap();
+                    // 与服务端一样：保存策略不改开关
+                    let off = l.iter().find(|p| p.entry == policy.entry).is_some_and(|p| p.off);
+                    let policy = pm_proto::RelayPolicyView { off, ..policy };
                     l.retain(|p| p.entry != policy.entry);
                     l.push(policy.clone());
                     Resp::ok(policy)
+                }
+                Req::RelaySwitch { entry, on } => {
+                    // 与服务端一样：打开时加上 http 用途、没有策略就建一份不限制路径的；关闭时策略保留
+                    let mut es = self.entries.lock().unwrap();
+                    let Some((e, _, _)) = es.iter_mut().find(|(e, _, _)| e.name == entry) else {
+                        return Resp::err("UNKNOWN_CREDENTIAL", "条目不存在");
+                    };
+                    let mut l = self.relays.lock().unwrap();
+                    let pos = l.iter().position(|p| p.entry == entry);
+                    if on {
+                        if !e.ops.iter().any(|o| o == "http") {
+                            e.ops.push("http".into());
+                        }
+                        match pos {
+                            Some(i) => l[i].off = false,
+                            None => l.push(pm_proto::RelayPolicyView {
+                                entry: entry.clone(),
+                                auth: "Authorization: Bearer {{secret}}".into(),
+                                open: true,
+                                ..Default::default()
+                            }),
+                        }
+                    } else if let Some(i) = pos {
+                        l[i].off = true;
+                    }
+                    let v = l.iter().find(|p| p.entry == entry).cloned().unwrap_or_default();
+                    Resp::ok(v)
                 }
                 Req::DeleteRelayPolicy { entry } => {
                     let mut l = self.relays.lock().unwrap();
@@ -830,9 +860,9 @@ fn every_template_escapes_injected_values() {
         "csrf": P, "nav": P, "conn": {"group": P, "suite": P, "peer": P}, "flash": P, "flash_kind": P, "heading": P, "message": P, "token": P,
         "st": status.clone(), "entries": [entry.clone(), key_entry], "form": {"name": P, "domains": P, "note": P, "self_signed": true, "auto_accept_host_key": true, "kind": P, "fields": [P, P], "new_rows": [2, 3], "host_keys": P, "ops": [P]}, "public_key": P,
         "original": P, "enroll": {"label": P, "url": P, "text": P, "minutes": 10},
-        "relay": {"exists": true, "allow": P, "models": P, "require": P, "auth": P, "response_headers": P,
+        "relay": {"exists": true, "off": false, "open": true, "allow": P, "models": P, "require": P, "auth": P, "response_headers": P,
             "max_requests_run": P, "max_bytes_run": P, "max_requests_day": P, "max_bytes_day": P},
-        "relay_shown": true, "relay_error": P, "relays": {P: [P, P]},
+        "relay_shown": true, "relay_http": true, "relay_error": P, "relays": {P: {"models": [P, P], "off": false, "open": true}},
         "tokens": [{"id": P, "label": P, "created": 0, "last_used": 0}], "pending": [{"id": P, "label": P, "expires_in_secs": 70,
             "kind": P, "host_port": P, "old_fingerprint": P, "new_fingerprint": P, "seen_at": 0}],
         "pins": [{"kind": P, "host_port": P, "algo": P, "fingerprint": P, "first_seen": 0}],
@@ -2229,6 +2259,7 @@ fn relay_form_round_trip_and_errors() {
         max_bytes_run: 0,
         max_requests_day: 2000,
         max_bytes_day: 0,
+        ..Default::default()
     };
     let form = relay_form_of(Some(&saved));
     assert!(form.exists);
@@ -2248,8 +2279,11 @@ fn relay_form_round_trip_and_errors() {
         (vec!["POST /v1/x".to_string()], vec!["json:model=m1".to_string()], RELAY_AUTH_DEFAULT, 0)
     );
     assert_eq!(form_lines(" a \n\n b"), vec!["a", "b"]);
-    // 写法错误：没有允许的请求、规则不是 json:、上限不是非负整数。
-    assert!(relay_policy_of("e", &RelayForm::default()).unwrap_err().contains("至少写一条"));
+    // 允许的请求留空：不限制路径（open），其余照常；有规则时 open 为假。
+    let open = relay_policy_of("e", &RelayForm { models: "m1".into(), ..RelayForm::default() }).unwrap();
+    assert!(open.open && !open.off && open.allow.is_empty() && open.require == vec!["json:model=m1".to_string()]);
+    assert!(!p.open);
+    // 写法错误：规则不是 json:、上限不是非负整数。
     let bad_rule = RelayForm { allow: "GET /a".into(), require: "model=x".into(), ..RelayForm::default() };
     assert!(relay_policy_of("e", &bad_rule).unwrap_err().contains("json:键=值"));
     let bad_number = RelayForm { allow: "GET /a".into(), max_requests_day: "-3".into(), ..RelayForm::default() };
@@ -2259,10 +2293,15 @@ fn relay_form_round_trip_and_errors() {
         [("exists", "1"), ("models", "a\nb"), ("max_bytes_run", "x")].iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
     let got = relay_form_from(&f);
     assert!(got.exists && got.models == "a\nb" && got.max_bytes_run == "x" && got.allow.is_empty());
+    assert!(got.open && !got.off, "留空的规则回填为不限制路径；没有 off 字段时是开着的");
+    // 已保存的状态带到表单里
+    let shown = relay_form_of(Some(&pm_proto::RelayPolicyView { entry: "e".into(), off: true, open: true, ..Default::default() }));
+    assert!(shown.exists && shown.off && shown.open);
 }
 
-/// 编辑页的中继策略卡片（relay_save / relay_delete / relay_error 与条目列表的标记）：只对 HTTP 条目显示；
-/// 保存要 CSRF；模型限制写进策略；出错时回填并说明；列表标出模型；删除后卡片回到"未设置"。
+/// 编辑页的中继策略卡片（relay_save / relay_delete / relay_switch / relay_error 与条目列表的标记）：策略表单只对 HTTP 条目显示；
+/// 保存要 CSRF；模型限制写进策略；出错时回填并说明；列表标出模型；删除后卡片回到"未设置"；
+/// 开关不管有没有配置过都能用：打开时加上 HTTP 用途并建不限制路径的策略，关闭时策略保留。
 #[tokio::test]
 async fn relay_policy_card_on_the_edit_page() {
     let (st, mock) = state();
@@ -2319,6 +2358,46 @@ async fn relay_policy_card_on_the_edit_page() {
     // 没有策略时再删：说明原因。
     let again = send(&st, Method::POST, "/entries/openrouter/relay/delete", Some(&cookie), Some(&format!("csrf={csrf}")), &[]).await;
     assert_eq!(again.status, StatusCode::BAD_REQUEST);
+
+    // 开关（relay_switch）：不管有没有配置过都能打开。只用 SSH 的条目也显示卡片，只有开关、没有策略表单。
+    let page = send(&st, Method::GET, "/entries/box/edit", Some(&cookie), None, &[]).await;
+    assert!(page.body.contains("打开中继") && page.body.contains("加上 HTTP 用途") && !page.body.contains("允许的模型"));
+    // 没有 CSRF 被拒，什么都不改
+    let r = send(&st, Method::POST, "/entries/box/relay/switch", Some(&cookie), Some("on=1"), &[]).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    assert!(mock.relays.lock().unwrap().is_empty());
+    // 打开：加上 http 用途，建一份不限制路径的策略
+    let r = send(&st, Method::POST, "/entries/box/relay/switch", Some(&cookie), Some(&format!("csrf={csrf}&on=1")), &[]).await;
+    assert_eq!(r.headers.get(header::LOCATION).unwrap(), "/entries/box/edit?done=relay-on");
+    {
+        let l = mock.relays.lock().unwrap();
+        assert!(l.len() == 1 && l[0].entry == "box" && l[0].open && !l[0].off && l[0].allow.is_empty());
+        let es = mock.entries.lock().unwrap();
+        assert!(es.iter().any(|(e, _, _)| e.name == "box" && e.ops.iter().any(|o| o == "http")));
+    }
+    let page = send(&st, Method::GET, "/entries/box/edit?done=relay-on", Some(&cookie), None, &[]).await;
+    assert!(page.body.contains("中继已打开") && page.body.contains("已启用") && page.body.contains("不限制路径"));
+    assert!(page.body.contains("关闭中继") && page.body.contains("允许的模型"), "打开后显示策略表单");
+    assert!(send(&st, Method::GET, "/entries", Some(&cookie), None, &[]).await.body.contains("中继：不限模型，不限制路径"));
+    // 关闭：策略保留，卡片显示"已关闭"，列表标出关闭
+    let r = send(&st, Method::POST, "/entries/box/relay/switch", Some(&cookie), Some(&format!("csrf={csrf}&on=0")), &[]).await;
+    assert_eq!(r.headers.get(header::LOCATION).unwrap(), "/entries/box/edit?done=relay-off");
+    assert!(mock.relays.lock().unwrap()[0].off);
+    let page = send(&st, Method::GET, "/entries/box/edit?done=relay-off", Some(&cookie), None, &[]).await;
+    assert!(page.body.contains("中继已关闭，策略保留") && page.body.contains("已关闭") && page.body.contains("打开中继"));
+    assert!(page.body.contains("name=\"off\" value=\"1\""), "保存策略时带上关着的状态");
+    assert!(send(&st, Method::GET, "/entries", Some(&cookie), None, &[]).await.body.contains("中继已关闭"));
+    // 关着时保存规则：不会把中继打开
+    let rules = format!("csrf={csrf}&allow={}&off=1", enc("GET /v1/models"));
+    assert_eq!(send(&st, Method::POST, "/entries/box/relay", Some(&cookie), Some(&rules), &[]).await.status, StatusCode::SEE_OTHER);
+    {
+        let l = mock.relays.lock().unwrap();
+        assert!(l[0].off && !l[0].open && l[0].allow == vec!["GET /v1/models".to_string()]);
+    }
+    // 再打开：按刚才的规则放行
+    send(&st, Method::POST, "/entries/box/relay/switch", Some(&cookie), Some(&format!("csrf={csrf}&on=1")), &[]).await;
+    let l = mock.relays.lock().unwrap();
+    assert!(!l[0].off && !l[0].open && l[0].allow.len() == 1);
 }
 
 /// 条目编辑页（详细设置）的排版：表单与详情页里的按钮一个尺寸（小号只留给表格行）；

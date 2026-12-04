@@ -233,6 +233,12 @@ pub enum Request {
     DeleteRelayPolicy {
         entry: String,
     },
+    /// 中继开关（网页）：`on` 为真时打开；条目没有 http 用途时加上，没有策略时建一份不限制路径的；
+    /// 为假时关闭，策略保留。返回 [`RelayPolicyView`]。
+    RelaySwitch {
+        entry: String,
+        on: bool,
+    },
     /// 托管证书（root）：服务器为别的主机签发证书并经 SSH 投递，返回 `Vec<ManagedCertView>`。
     ManagedCerts,
     /// 新增或替换一张托管证书的配置（按域名唯一），返回保存后的 [`ManagedCertView`]。
@@ -587,6 +593,12 @@ pub struct RelayPolicyView {
     pub max_requests_day: u64,
     #[serde(default)]
     pub max_bytes_day: u64,
+    /// 中继已关闭（策略保留）。只读：保存策略不改它，开关用 `RelaySwitch`。
+    #[serde(default)]
+    pub off: bool,
+    /// 不限制路径（"允许的请求"可以为空）；管理凭据或账号的路径仍然拒绝。
+    #[serde(default)]
+    pub open: bool,
 }
 
 /// 托管证书的配置与状态（root 查看与设置）。配置四项来自 `passmanager cert add`，其余由服务填写。
@@ -1362,6 +1374,13 @@ mod tests {
         let mut c = Client::connect_stream(Pipe { input: std::io::Cursor::new(v), output: vec![] }, &Hello::Root { v: 1 }).unwrap();
         assert_eq!(c.relay(&req, &mut &b""[..], &mut |_| Ok(()), &mut Vec::new(), &|| false).unwrap_err().code, "FORBIDDEN");
         assert!(req.is_usage() && Request::RelayClose { run: "r".into() }.is_usage() && !Request::RelayPolicies.is_usage());
+        // 中继开关只给网页与 root：Agent 不能自己打开中继
+        let sw = Request::RelaySwitch { entry: "or".into(), on: true };
+        assert!(!sw.is_usage());
+        assert_eq!(serde_json::to_string(&sw).unwrap(), r#"{"op":"relay_switch","entry":"or","on":true}"#);
+        // 旧客户端发来的策略没有 off/open：按"开着、按规则"处理
+        let old: RelayPolicyView = serde_json::from_str(r#"{"entry":"or","allow":["GET /v1/x"],"auth":"A: {{secret}}"}"#).unwrap();
+        assert!(!old.off && !old.open);
     }
 
     #[test]

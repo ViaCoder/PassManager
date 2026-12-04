@@ -373,7 +373,8 @@ pub fn alias_list() -> ExitCode {
     match root_call::<Vec<pm_proto::AliasView>>(Request::Aliases) {
         Ok(list) => {
             for a in &list {
-                println!("alias://{}\t{}\t{}", a.name, a.url, a.note);
+                // 真实地址只在网页管理里看（服务端对 root 已经换成 alias://），这里只列别名与备注
+                println!("alias://{}\t{}", a.name, a.note);
             }
             println!("共 {} 个别名", list.len());
             ExitCode::SUCCESS
@@ -389,7 +390,7 @@ pub fn alias_add(name: String, url: String, note: String) -> ExitCode {
     }
     match root_call::<pm_proto::AliasView>(Request::PutAlias { name, url, note }) {
         Ok(a) => {
-            println!("已保存：alias://{} → {}（这台主机不能再被 Agent 直接访问）", a.name, a.url);
+            println!("已保存：alias://{}（这台主机不能再被 Agent 直接访问；真实地址只在网页管理里显示）", a.name);
             ExitCode::SUCCESS
         }
         Err(e) => fail(e),
@@ -413,7 +414,12 @@ pub fn alias_remove(name: String) -> ExitCode {
 /// 一份策略的文字形式（`relay list` 与 `relay set` 的输出；不含任何密钥）。
 pub fn relay_text(p: &pm_proto::RelayPolicyView) -> String {
     let lim = |n: u64| if n == 0 { "不限".to_string() } else { n.to_string() };
-    let mut out = format!("{}\n  认证头：{}\n", p.entry, p.auth);
+    let state = match (p.off, p.open) {
+        (true, _) => "已关闭",
+        (false, true) => "已开启，不限制路径",
+        (false, false) => "已开启，按规则放行",
+    };
+    let mut out = format!("{}（{state}）\n  认证头：{}\n", p.entry, p.auth);
     for a in &p.allow {
         out.push_str(&format!("  允许：{a}\n"));
     }
@@ -458,6 +464,24 @@ pub fn relay_set(policy: pm_proto::RelayPolicyView) -> ExitCode {
     match root_call::<pm_proto::RelayPolicyView>(Request::PutRelayPolicy { policy }) {
         Ok(p) => {
             println!("已保存：\n{}", relay_text(&p));
+            ExitCode::SUCCESS
+        }
+        Err(e) => fail(e),
+    }
+}
+
+/// `passmanager relay on|off`：打开或关闭中继（名字可以写 alias://别名）。
+pub fn relay_switch(name: String, on: bool) -> ExitCode {
+    if let Err(e) = need_root(&layout()) {
+        return fail(e);
+    }
+    match root_call::<pm_proto::RelayPolicyView>(Request::RelaySwitch { entry: name, on }) {
+        Ok(p) if p.off && p.allow.is_empty() && !p.open => {
+            println!("{} 没有中继策略，本来就是关闭的", p.entry);
+            ExitCode::SUCCESS
+        }
+        Ok(p) => {
+            println!("{}\n{}", if on { "已打开：" } else { "已关闭：" }, relay_text(&p));
             ExitCode::SUCCESS
         }
         Err(e) => fail(e),
@@ -976,6 +1000,23 @@ pub fn import_cert(chain: &Path, key: &Path) -> ExitCode {
 mod tests {
     use super::*;
     use pm_platform::seal::linux::SystemdCredsSealer;
+
+    #[test]
+    fn relay_text_shows_the_switch_state() {
+        let mut p = pm_proto::RelayPolicyView {
+            entry: "or".into(),
+            allow: vec!["GET /v1/x".into()],
+            auth: "authorization: Bearer {{secret}}".into(),
+            max_requests_day: 7,
+            ..Default::default()
+        };
+        let t = relay_text(&p);
+        assert!(t.starts_with("or（已开启，按规则放行）\n") && t.contains("允许：GET /v1/x") && t.contains("7 个请求"), "{t}");
+        p.open = true;
+        assert!(relay_text(&p).starts_with("or（已开启，不限制路径）"));
+        p.off = true;
+        assert!(relay_text(&p).starts_with("or（已关闭）"));
+    }
 
     #[test]
     fn unit_group_names_are_validated() {
