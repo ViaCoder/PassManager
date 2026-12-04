@@ -4,6 +4,22 @@ English | [简体中文](CHANGELOG.zh-CN.md)
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.3.11-rc.36] - 2026-12-05
+
+### Added
+
+- **sudo options through `passmanager ssh`.** With the sudo switch on, a command may start with `sudo -u USER`, `-g
+  GROUP`, `-E`, `-H`, `--preserve-env[=VARS]` or `--` before the command; the options go to sudo, quoted one by one,
+  and the command still reads `/dev/null`. `sudo -v`, `sudo -l` and `sudo -ll` on their own only check the password
+  (nothing is cached). Before, any option-first form was run as a command and failed.
+
+### Changed
+
+- **Unsupported sudo forms are refused before connecting** (with the switch on): other options such as `-i`, `-s`,
+  `-e` or `-b`, and sudo without a command, return `BAD_REQUEST` naming the option and the supported forms. Without a
+  command, `-i` / `-s` would start a shell that could read the password line under NOPASSWD. The lookup `how` text
+  lists the supported forms.
+
 ## [0.3.11-rc.35] - 2026-12-05
 
 ### Fixed

@@ -4,6 +4,20 @@
 
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.3.11-rc.36] - 2026-12-05
+
+### 新增
+
+- **经 `passmanager ssh` 的 sudo 可以带选项。** sudo 开关打开时，命令开头可以写 `sudo -u 账号`、`-g 组`、`-E`、`-H`、
+  `--preserve-env[=变量]` 或 `--`，再跟命令；选项逐个引用后交给 sudo，命令读的仍是 `/dev/null`。单独的 `sudo -v`、
+  `sudo -l`、`sudo -ll` 只检查口令，不留认证缓存。以前以选项开头的写法会被当成命令执行而出错。
+
+### 变更
+
+- **不支持的 sudo 写法在连主机之前就拒绝**（开关打开时）：`-i`、`-s`、`-e`、`-b` 等其他选项，以及不带命令的 sudo，
+  返回 `BAD_REQUEST`，说明里写出是哪个选项和支持的写法。不带命令的 `-i` / `-s` 会开一个 shell，遇到免口令的 sudo 时
+  可能读走口令那一行。lookup 的 `how` 列出支持的写法。
+
 ## [0.3.11-rc.35] - 2026-12-05
 
 ### 修复

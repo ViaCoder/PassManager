@@ -98,6 +98,9 @@ Agent 只从 MCP 了解 PassManager 的用法（服务器说明、工具描述�
   `sudo` 使用 `password` 字段（sudo 开关打开时）。Agent 只能看到字段**名称**。
 - **sudo 口令**：有口令的条目在编辑页上都有"sudo 口令"开关：关闭（默认）；打开（用它登录时，`sudo` 代入它自己的口令）；
   只作 sudo（不用于登录；不管用哪个凭据登录它绑定的主机，`sudo` 都代入它的口令）。口令只交给 sudo，命令本身读的是 `/dev/null`。
+  支持的写法：`sudo [-u 账号] [-g 组] [-E] [-H] [--preserve-env[=变量]] 命令`，以及单独的 `sudo -v` / `sudo -l`（只检查口令，
+  不留认证缓存）。其他选项和不带命令的 `sudo -i` / `sudo -s` 直接拒绝。开头 `sudo` 之后的整段都经 sudo 执行，
+  多条命令请写成 `sudo sh -c 'cd /x && y'`。
 - **SSH 私钥**：`--kind ssh-key` 保存未加密的 OpenSSH/PEM 私钥（ECDSA P-384、Ed25519、RSA），只显示公钥指纹。私钥条目用公钥登录，
   兼容加固的 sshd 配置（`mlkem768x25519-sha256` / `ecdh-sha2-nistp384`、`aes256-gcm@openssh.com`、
   `hmac-sha2-512-etm@openssh.com`、`AuthenticationMethods publickey`）。RSA 私钥用 `rsa-sha2-512` 签名（服务器只宣告

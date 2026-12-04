@@ -203,7 +203,7 @@
       {% endif %}{% endfor %}
     </div>
   </div>
-  <p class="hint">经 PassManager 执行以 <code>sudo </code> 开头的 SSH 命令时，服务器把口令只交给 sudo，命令本身读不到。{% if sudo_mode == "on" %}现在用这个条目登录时代入它自己的口令。{% elif sudo_mode == "only" %}现在这个条目不用于登录；连到它绑定的主机时（不管用哪个条目登录），sudo 都代入它的口令。{% else %}现在关着，sudo 命令原样执行。打开：用这个条目登录时代入它的口令；只作 sudo：登录用别的条目或私钥，sudo 用这个口令。{% endif %}{% if not sudo_ssh %}打开时会给条目加上 SSH 用途。{% endif %}</p>
+  <p class="hint">经 PassManager 执行以 <code>sudo </code> 开头的 SSH 命令时，服务器把口令只交给 sudo，命令本身读不到。{% if sudo_mode == "on" %}现在用这个条目登录时代入它自己的口令。{% elif sudo_mode == "only" %}现在这个条目不用于登录；连到它绑定的主机时（不管用哪个条目登录），sudo 都代入它的口令。{% else %}现在关着，sudo 命令原样执行。打开：用这个条目登录时代入它的口令；只作 sudo：登录用别的条目或私钥，sudo 用这个口令。{% endif %}{% if not sudo_ssh %}打开时会给条目加上 SSH 用途。{% endif %}可以带 <code>-u 账号</code>、<code>-g 组</code>、<code>-E</code>、<code>-H</code>；单独的 <code>sudo -v</code> 只检查口令；<code>-i</code>、<code>-s</code> 等其他选项不支持，多条命令写成 <code>sudo sh -c '…'</code>。</p>
 </section>
 {% endif %}
 {% if original and not shown %}

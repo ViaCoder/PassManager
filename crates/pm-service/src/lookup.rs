@@ -177,7 +177,11 @@ fn relay_how(payload: &Payload, e: &Entry, origin: &str, base: &str) -> String {
 
 /// ssh / scp 的写法；`sudo` 为真时（条目打开了 sudo 开关，或主机有"只作 sudo 口令"的条目）说明 sudo 会自动得到口令。
 fn ssh_how(target: &str, sudo: bool) -> String {
-    let sudo = if sudo { "; a command starting with \"sudo \" gets the password automatically" } else { "" };
+    let sudo = if sudo {
+        "; a command starting with \"sudo \" gets the password automatically (sudo [-u USER] [-g GROUP] [-E] [-H] COMMAND, or sudo -v / sudo -l alone; several commands: sudo sh -c '...')"
+    } else {
+        ""
+    };
     format!(
         "ssh {{\"target\":\"{target}\",\"command\":\"<command>\"}}; scp {{\"source\":\"<local file>\",\"destination\":\"{target}:/<path>\"}}{sudo}"
     )

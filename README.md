@@ -104,6 +104,9 @@ What else 0.2.0 adds on top of `http` / `ssh` / `scp`:
 - **sudo passwords**: each entry with a password has a "sudo 口令" switch on its edit page: off (default), on (its own
   password goes to `sudo` when it logs in) or sudo-only (never used to log in; `sudo` on a host it is bound to gets its
   password whichever credential logs in). The password goes only to sudo; the command itself reads `/dev/null`.
+  Supported forms: `sudo [-u USER] [-g GROUP] [-E] [-H] [--preserve-env[=VARS]] COMMAND`, and `sudo -v` / `sudo -l` on
+  their own (they only check the password; nothing is cached). Other options and `sudo -i` / `sudo -s` without a command
+  are refused. Everything after the leading `sudo` runs under sudo, so use `sudo sh -c 'cd /x && y'` for several commands.
 - **SSH keys**: `--kind ssh-key` stores an unencrypted OpenSSH/PEM private key (ECDSA P-384, Ed25519, RSA). Only the public
   fingerprint is shown. Public-key login is used for key entries and works with hardened sshd profiles
   (`mlkem768x25519-sha256` / `ecdh-sha2-nistp384`, `aes256-gcm@openssh.com`, `hmac-sha2-512-etm@openssh.com`, `AuthenticationMethods publickey`). RSA keys sign with `rsa-sha2-512` (or `rsa-sha2-256` when the server

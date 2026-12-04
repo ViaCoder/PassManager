@@ -1051,15 +1051,20 @@ impl Shared {
                     }
                     None => http::SudoSource::None,
                 };
+                // sudo 开关打开时先解析 sudo 的选项：不支持的写法在连主机之前就拒绝
+                let plan = match (&rest, &source) {
+                    (Some(r), http::SudoSource::Login | http::SudoSource::Only(_)) => Some(ssh::parse_sudo(r)?),
+                    _ => None,
+                };
                 let (session, t, redactor) = self.ssh_session(&target).await?;
-                // 有口令时由服务通过 stdin 交给 sudo，命令去掉开头的 `sudo `；没有时命令原样执行。
+                // 有口令时由服务通过 stdin 交给 sudo，命令行按解析结果套上包装；没有时命令原样执行。
                 let pw = match source {
                     http::SudoSource::Login if !t.secret.is_empty() => Some(t.secret.clone()),
                     http::SudoSource::Only(p) => Some(p),
                     _ => None,
                 };
-                let (cmd, sudo) = match (rest, pw.as_ref()) {
-                    (Some(r), Some(p)) => (r, Some(p.as_str())),
+                let (cmd, sudo) = match (plan, pw.as_ref()) {
+                    (Some(pl), Some(p)) => (Zeroizing::new(ssh::sudo_line(&pl)), Some(p.as_str())),
                     _ => (command.clone(), None),
                 };
                 let r = ssh::exec(&session.handle, &cmd, sudo, &redactor).await;

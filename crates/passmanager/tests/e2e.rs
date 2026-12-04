@@ -694,6 +694,18 @@ fn end_to_end() {
     let r: SshResult = serde_json::from_value(ssh(&mut agent, me("deploy"), "sudo systemctl restart x").unwrap()).unwrap();
     assert!(r.stdout.contains("ran: sh -c 'IFS= read -r p;") && r.stdout.contains("pm-sudo 'systemctl restart x'"), "{}", r.stdout);
     assert!(r.stdout.contains("sudo -k -S -p") && !r.stdout.contains("sudo -n"), "{}", r.stdout);
+    // 带选项：-u 等逐个引用后交给 sudo；整条只有 -v 时只检查口令；-i 等不支持的写法直接拒绝
+    let r: SshResult = serde_json::from_value(ssh(&mut agent, me("deploy"), "sudo -u www-data id").unwrap()).unwrap();
+    assert!(r.stdout.contains("pm-sudo 'id' '-u' 'www-data'"), "{}", r.stdout);
+    let r: SshResult = serde_json::from_value(ssh(&mut agent, me("deploy"), "sudo -v").unwrap()).unwrap();
+    assert!(
+        r.stdout.contains("sudo -k -S -p") && r.stdout.contains("pm-sudo '-v'") && !r.stdout.contains("exec </dev/null"),
+        "{}",
+        r.stdout
+    );
+    for bad in ["sudo -i", "sudo -s", "sudo -e /etc/hosts", "sudo -u bob"] {
+        assert_eq!(code(ssh(&mut agent, me("deploy"), bad)), "BAD_REQUEST", "{bad}");
+    }
     // 同一主机再加一个口令条目：两条同样具体，不指定时 AMBIGUOUS；标成"只作 sudo 口令"后不参与登录，
     // 登录仍用 srv，sudo 改用它的口令；指名用它登录被拒绝。
     add(&mut admin, "srv-sudo", "sudo-only-pw-31", &["localhost"], false).unwrap();

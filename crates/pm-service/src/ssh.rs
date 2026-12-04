@@ -6,7 +6,8 @@
 //!   多字段条目使用名为 `password` 的字段。
 //! - sudo：命令以 `sudo ` 开头、条目打开了 sudo 开关（或主机有"只作 sudo 口令"的条目）时，口令只交给 sudo 自己
 //!   （`sudo -k -S` 从 stdin 读一行后直接执行命令），命令的 stdin 是 /dev/null：免口令的 sudo 或 root 账号不读口令时，
-//!   口令也不会落进命令的输入。没有可用的口令时 `sudo` 命令原样执行。见 `SUDO_WRAP`。
+//!   口令也不会落进命令的输入。开头可以带 `-u`、`-g`、`-E`、`-H`、`--preserve-env`；整条只有 `-v` / `-l` 时只检查口令。
+//!   其他选项和不带命令的写法直接拒绝。没有可用的口令时 `sudo` 命令原样执行。见 `parse_sudo`、`SUDO_WRAP`。
 //! - 算法偏好：密钥交换优先 mlkem768x25519-sha256（后量子混合），其次 ecdh-sha2-nistp384，再兼容 curve25519；
 //!   加密优先 aes256-gcm@openssh.com；主机密钥与公钥认证支持 ecdsa-sha2-nistp384。
 //!   （russh 不支持 sntrup761x25519-sha512，对只提供它与 nistp384 的旧主机会协商 ecdh-sha2-nistp384。）
@@ -339,26 +340,115 @@ pub(crate) fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
 
-/// sudo 的包装脚本（经 `sh -c 脚本 pm-sudo 命令` 执行，`$1` 是命令）：
-/// 1. 读出第一行（口令），经管道交给 `sudo -k -S -p ''`，sudo 验证后直接执行命令。只调用一次 sudo，不靠认证缓存：
+/// sudo 的包装脚本（经 `sh -c 脚本 pm-sudo 命令 [选项…]` 执行，`$1` 是命令，其余是 `parse_sudo` 认可的选项）：
+/// 1. 读出第一行（口令），经管道交给 `sudo -k -S -p '' 选项…`，sudo 验证后直接执行命令。只调用一次 sudo，不靠认证缓存：
 ///    `-k` 让 sudo 不用也不更新缓存（`man sudo`："will not update the user's cached credentials"），
 ///    所以执行完不留可复用的认证，`timestamp_timeout=0` 的主机也照常工作。
 ///    rc.34 先 `sudo -k -S -v` 再 `sudo -n` 执行：`-k` 让第一步不写缓存，第二步总是报 "a password is required"。
 /// 2. sudo 执行的 sh 先把自己的 stdin 换成 /dev/null，再执行命令：sudo 不需要口令时（NOPASSWD 或本来就是 root）
 ///    口令留在管道里，命令也读不到。
 /// 3. 退出码与命令相同；口令错误时是 sudo 的退出码，命令不执行。printf 是 sh 的内建命令，口令不会出现在进程参数里。
-const SUDO_WRAP: &str = r#"IFS= read -r p; printf '%s\n' "$p" | sudo -k -S -p '' -- sh -c 'exec </dev/null; exec sh -c "$1"' pm-sudo "$1"; s=$?; unset p; exit "$s""#;
+const SUDO_WRAP: &str = r#"IFS= read -r p; c=$1; shift; printf '%s\n' "$p" | sudo -k -S -p '' "$@" -- sh -c 'exec </dev/null; exec sh -c "$1"' pm-sudo "$c"; s=$?; unset p; exit "$s""#;
 
-/// 远端要执行的命令行（`sudo` 为真时套上 `SUDO_WRAP`）。
-fn command_line(command: &str, sudo: bool) -> String {
-    if sudo { format!("sh -c {} pm-sudo {}", shell_quote(SUDO_WRAP), shell_quote(command)) } else { command.to_string() }
+/// 只检查口令或列出权限（`sudo -v`、`sudo -l`、`sudo -ll`，`$@` 就是这个选项）：口令同样经管道交给 `sudo -k -S`，
+/// 不执行任何命令，也不留认证缓存。口令正确时退出码 0，错误时非 0。
+const SUDO_CHECK_WRAP: &str = r#"IFS= read -r p; printf '%s\n' "$p" | sudo -k -S -p '' "$@"; s=$?; unset p; exit "$s""#;
+
+/// `sudo ` 后面那部分解析出来的用法：`opts` 是交给 sudo 的选项（逐个引用后放在 `-p ''` 之后）；
+/// `command` 是以 root（或 `-u` 指定的账号）执行的命令，原样交给 `sh -c`；为 None 时只检查（`-v` / `-l` / `-ll`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SudoPlan {
+    pub opts: Vec<String>,
+    pub command: Option<String>,
 }
 
-/// 执行命令。`sudo` 是要交给 sudo 的口令：有值时命令套上 `SUDO_WRAP`，口令一行写进 stdin。
+/// 命令里可能有敏感内容：用完清零（和原来的 `Zeroizing` 命令一样）。
+impl Drop for SudoPlan {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.opts.zeroize();
+        self.command.zeroize();
+    }
+}
+
+/// sudo 支持的写法，出错时附在说明里。
+const SUDO_USAGE: &str = "supported: sudo [-u USER] [-g GROUP] [-E] [-H] [--preserve-env[=VARS]] [--] COMMAND, or sudo -v / sudo -l / sudo -ll alone; for several commands use sudo sh -c '...'";
+
+/// 解析 `sudo ` 后面的部分：只认开头的几个选项，命令原样保留。其余选项（`-i`、`-s`、`-e`、`-b` 等）与没有命令的写法
+/// 一律拒绝：不带命令的 `-i` / `-s` 会开一个读 stdin 的 shell，遇到免口令的 sudo 时会把口令那一行当命令读走。
+pub fn parse_sudo(rest: &str) -> Result<SudoPlan, ApiErr> {
+    // 账号名、组名：字母数字和 . _ # -，不能以 - 开头（#数字 是 uid / gid）
+    let name_ok = |v: &str| !v.is_empty() && !v.starts_with('-') && v.chars().all(|c| c.is_ascii_alphanumeric() || "._#-".contains(c));
+    // 环境变量列表：字母数字、下划线和逗号
+    let env_ok = |v: &str| !v.is_empty() && v.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == ',');
+    // 出错时只显示选项的前 32 个字符
+    let bad = |tok: &str, why: &str| err("BAD_REQUEST", format!("sudo {} {why}; {SUDO_USAGE}", tok.chars().take(32).collect::<String>()));
+    let whole = rest.trim();
+    // 整条只有 -v / -l / -ll：只检查，不执行命令
+    if matches!(whole, "-v" | "--validate" | "-l" | "--list" | "-ll") {
+        return Ok(SudoPlan { opts: vec![whole.to_string()], command: None });
+    }
+    let mut opts = Vec::new();
+    let mut s = rest.trim_start();
+    while s.starts_with('-') {
+        // 取出一个以空白分隔的选项
+        let end = s.find(char::is_whitespace).unwrap_or(s.len());
+        let tok = &s[..end];
+        let after = s[end..].trim_start();
+        match tok {
+            // -- 之后都是命令
+            "--" => {
+                s = after;
+                break;
+            }
+            "-E" | "-H" | "--preserve-env" => {
+                opts.push(tok.to_string());
+                s = after;
+            }
+            // -u / -g 后面跟一个名字
+            "-u" | "-g" => {
+                let e = after.find(char::is_whitespace).unwrap_or(after.len());
+                if !name_ok(&after[..e]) {
+                    return Err(bad(tok, "needs a plain user or group name"));
+                }
+                opts.push(tok.to_string());
+                opts.push(after[..e].to_string());
+                s = after[e..].trim_start();
+            }
+            _ if tok.strip_prefix("--user=").or_else(|| tok.strip_prefix("--group=")).is_some_and(name_ok) => {
+                opts.push(tok.to_string());
+                s = after;
+            }
+            _ if tok.strip_prefix("--preserve-env=").is_some_and(env_ok) => {
+                opts.push(tok.to_string());
+                s = after;
+            }
+            _ => return Err(bad(tok, "is not supported here")),
+        }
+    }
+    if s.trim().is_empty() {
+        return Err(bad(whole, "needs a command (an interactive shell is not supported)"));
+    }
+    Ok(SudoPlan { opts, command: Some(s.to_string()) })
+}
+
+/// 远端要执行的命令行：按 `SudoPlan` 套上 `SUDO_WRAP`（执行命令）或 `SUDO_CHECK_WRAP`（只检查）。口令另经 stdin 交给它。
+pub fn sudo_line(plan: &SudoPlan) -> String {
+    let mut line = match &plan.command {
+        Some(c) => format!("sh -c {} pm-sudo {}", shell_quote(SUDO_WRAP), shell_quote(c)),
+        None => format!("sh -c {} pm-sudo", shell_quote(SUDO_CHECK_WRAP)),
+    };
+    for o in &plan.opts {
+        line.push(' ');
+        line.push_str(&shell_quote(o));
+    }
+    line
+}
+
+/// 执行命令行 `command`（经 sudo 时是 `sudo_line` 的结果）。`sudo` 是要交给 sudo 的口令：有值时一行写进 stdin。
 pub async fn exec(handle: &Handle<Checker>, command: &str, sudo: Option<&str>, redactor: &Redactor) -> Result<SshResult, ApiErr> {
     let mut ch = handle.channel_open_session().await.map_err(|e| err("UPSTREAM_ERROR", format!("open channel: {e}")))?;
-    let cmd = command_line(command, sudo.is_some());
-    ch.exec(true, cmd.as_bytes()).await.map_err(|e| err("UPSTREAM_ERROR", format!("exec: {e}")))?;
+    ch.exec(true, command.as_bytes()).await.map_err(|e| err("UPSTREAM_ERROR", format!("exec: {e}")))?;
     if let Some(pw) = sudo {
         let line = Zeroizing::new(format!("{pw}\n"));
         let _ = ch.data_bytes(line.as_bytes().to_vec()).await;
@@ -534,14 +624,17 @@ mod tests {
             concat!(
                 "#!/bin/sh\n",
                 "S=; N=; V=\n",
-                "while [ $# -gt 0 ]; do case \"$1\" in -k) ;; -S) S=1;; -n) N=1;; -v) V=1;; -p) shift;; --) shift; break;; *) break;; esac; shift; done\n",
+                "U=; L=\n",
+                "while [ $# -gt 0 ]; do case \"$1\" in -k|-E|-H|--preserve-env*) ;; -S) S=1;; -n) N=1;; -v) V=1;; -l|-ll) L=1;; -u|-g) shift; U=\"$U $1\";; -p) shift;; --) shift; break;; *) break;; esac; shift; done\n",
                 "if [ \"$MODE\" = pw ]; then\n",
                 "  if [ -n \"$N\" ]; then echo 'sudo: a password is required' >&2; exit 1; fi\n",
                 "  [ -n \"$S\" ] || { echo 'sudo: a terminal is required' >&2; exit 1; }\n",
                 "  IFS= read -r x || x=\n",
                 "  [ \"$x\" = right ] || { echo 'Sorry, try again.' >&2; exit 1; }\n",
                 "fi\n",
+                "[ -n \"$U\" ] && echo \"as:$U\" >&2\n",
                 "[ -n \"$V\" ] && exit 0\n",
+                "[ -n \"$L\" ] && { echo listed; exit 0; }\n",
                 "[ $# -gt 0 ] || exit 0\n",
                 "exec \"$@\"\n",
             ),
@@ -565,7 +658,7 @@ mod tests {
             (o.status.code(), String::from_utf8_lossy(&o.stdout).to_string(), String::from_utf8_lossy(&o.stderr).to_string())
         };
         let run = |mode: &str, pw: &str, cmd: &str| {
-            let (code, out, _) = run_line(&command_line(cmd, true), mode, pw);
+            let (code, out, _) = run_line(&sudo_line(&parse_sudo(cmd).unwrap()), mode, pw);
             (code, out)
         };
         // 免口令（NOPASSWD 或 root）与要口令：命令都执行，且读不到口令
@@ -575,7 +668,7 @@ mod tests {
             assert_eq!(run(mode, "right", "id >/dev/null && echo ok"), (Some(0), "ok\n".into()), "{mode}");
         }
         // 口令错误：命令不执行，返回 sudo 的退出码，sudo 的提示照常出现在 stderr
-        let (code, out, errs) = run_line(&command_line("echo ran", true), "pw", "wrong");
+        let (code, out, errs) = run_line(&sudo_line(&parse_sudo("echo ran").unwrap()), "pw", "wrong");
         assert_eq!((code, out.as_str()), (Some(1), ""));
         assert!(errs.contains("Sorry, try again."), "{errs}");
         // 退出码与命令相同；命令里的引号原样保留
@@ -590,8 +683,89 @@ mod tests {
         // 新包装只调用一次 sudo，不用 -n 或 -v（不靠认证缓存）
         assert_eq!(SUDO_WRAP.matches("| sudo ").count(), 1, "只调用一次 sudo（pm-sudo 只是 $0 的名字）");
         assert!(!SUDO_WRAP.contains(" -n") && !SUDO_WRAP.contains(" -v"));
-        // 不用 sudo 时命令原样
-        assert_eq!(command_line("uptime", false), "uptime");
+        // 带选项：选项交给 sudo，命令照样读不到口令
+        let (code, out, errs) = run_line(&sudo_line(&parse_sudo("-u bob -E -- cat; echo end").unwrap()), "nopw", "right");
+        assert_eq!((code, out.as_str()), (Some(0), "end\n"));
+        assert!(errs.contains("as: bob"), "{errs}");
+        let (code, _, errs) = run_line(&sudo_line(&parse_sudo("-u bob -g staff echo ran").unwrap()), "pw", "wrong");
+        assert_eq!(code, Some(1));
+        assert!(errs.contains("Sorry, try again."), "{errs}");
+        // 只检查：-v 口令正确 0、错误 1；-l 列出
+        let v = sudo_line(&parse_sudo("-v").unwrap());
+        assert_eq!(run_line(&v, "pw", "right").0, Some(0));
+        let (code, _, errs) = run_line(&v, "pw", "wrong");
+        assert_eq!(code, Some(1));
+        assert!(errs.contains("Sorry, try again."), "{errs}");
+        assert_eq!(run_line(&sudo_line(&parse_sudo("-l").unwrap()), "pw", "right").1, "listed\n");
+        assert_eq!(SUDO_CHECK_WRAP.matches("| sudo ").count(), 1);
+    }
+
+    #[test]
+    fn parse_sudo_accepts_only_safe_options() {
+        let plan =
+            |o: &[&str], c: Option<&str>| SudoPlan { opts: o.iter().map(|s| s.to_string()).collect(), command: c.map(str::to_string) };
+        // 没有选项：命令原样（引号、管道都保留）
+        assert_eq!(parse_sudo("systemctl restart x").unwrap(), plan(&[], Some("systemctl restart x")));
+        assert_eq!(parse_sudo("  sh -c 'cd /x && y' ").unwrap(), plan(&[], Some("sh -c 'cd /x && y' ")));
+        // 认可的选项
+        assert_eq!(parse_sudo("-u bob id -u").unwrap(), plan(&["-u", "bob"], Some("id -u")));
+        assert_eq!(parse_sudo("-u #1000 -g www-data -E -H id").unwrap(), plan(&["-u", "#1000", "-g", "www-data", "-E", "-H"], Some("id")));
+        assert_eq!(
+            parse_sudo("--user=bob --group=adm --preserve-env=PATH,HOME env").unwrap(),
+            plan(&["--user=bob", "--group=adm", "--preserve-env=PATH,HOME"], Some("env"))
+        );
+        assert_eq!(parse_sudo("--preserve-env -- -weird-name arg").unwrap(), plan(&["--preserve-env"], Some("-weird-name arg")));
+        // 只检查
+        for m in ["-v", "--validate", "-l", "--list", "-ll", " -v "] {
+            assert_eq!(parse_sudo(m).unwrap(), plan(&[m.trim()], None), "{m}");
+        }
+        // 拒绝：交互 shell、编辑、后台、其他选项、没有命令、名字不规矩、-v 再带命令
+        for bad in [
+            "-i",
+            "-s",
+            "-i id",
+            "-s id",
+            "-e /etc/x",
+            "-b id",
+            "-n id",
+            "-k id",
+            "-S id",
+            "-p x id",
+            "-h host id",
+            "-C 3 id",
+            "-D /tmp id",
+            "-R /x id",
+            "-T 5 id",
+            "-U bob -l",
+            "-A id",
+            "-K",
+            "-iu bob",
+            "-EH id",
+            "-u",
+            "-u bob",
+            "-u 'bob' id",
+            "-u -E id",
+            "-u $(x) id",
+            "--user=a;b id",
+            "--preserve-env=A=B id",
+            "-E",
+            "--",
+            "",
+            "-v id",
+            "-l id",
+            "-u bob -v",
+        ] {
+            let e = parse_sudo(bad).unwrap_err();
+            assert_eq!(e.code, "BAD_REQUEST", "{bad}");
+            assert!(e.message.contains("supported:"), "{bad}: {}", e.message);
+        }
+        // 出错说明只带选项的前 32 个字符
+        let long = format!("-x{} id", "a".repeat(100));
+        assert!(!parse_sudo(&long).unwrap_err().message.contains(&"a".repeat(40)));
+        // 命令行：选项逐个引用放在后面，命令只出现一次
+        let l = sudo_line(&parse_sudo("-u bob echo 'hi'").unwrap());
+        assert!(l.ends_with(&format!("pm-sudo {} '-u' 'bob'", shell_quote("echo 'hi'"))), "{l}");
+        assert!(sudo_line(&parse_sudo("-v").unwrap()).ends_with("pm-sudo '-v'"));
     }
 
     #[test]
