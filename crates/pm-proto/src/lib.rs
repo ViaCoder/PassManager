@@ -239,6 +239,12 @@ pub enum Request {
         entry: String,
         on: bool,
     },
+    /// sudo 口令开关（网页、root）：`mode` 是 `off`（默认，sudo 命令原样执行）、`on`（用这个条目登录时，以 sudo 开头的命令
+    /// 代入它的口令）或 `only`（只作 sudo 口令，不用于登录）。打开时条目没有 ssh 用途会加上。返回 [`SudoSwitchView`]。
+    SudoSwitch {
+        entry: String,
+        mode: String,
+    },
     /// 托管证书（root）：服务器为别的主机签发证书并经 SSH 投递，返回 `Vec<ManagedCertView>`。
     ManagedCerts,
     /// 新增或替换一张托管证书的配置（按域名唯一），返回保存后的 [`ManagedCertView`]。
@@ -504,6 +510,16 @@ pub struct EntryView {
     /// 口令 / 令牌条目的行数（网页按行显示遮罩，每行可以单独删除）；SSH 私钥与多字段条目为 0。只有行数，没有内容。
     #[serde(default)]
     pub secret_lines: usize,
+    /// sudo 口令开关：`off`、`on` 或 `only`（旧服务端没有这个字段，按 `off`）。
+    #[serde(default)]
+    pub sudo: String,
+}
+
+/// `SudoSwitch` 的结果：条目名与保存后的用法。
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+pub struct SudoSwitchView {
+    pub entry: String,
+    pub mode: String,
 }
 
 /// `ShowEntry` 的结果：单值条目的值，或多字段条目的全部字段（名称，值）。
@@ -1378,6 +1394,16 @@ mod tests {
         let sw = Request::RelaySwitch { entry: "or".into(), on: true };
         assert!(!sw.is_usage());
         assert_eq!(serde_json::to_string(&sw).unwrap(), r#"{"op":"relay_switch","entry":"or","on":true}"#);
+        // sudo 口令开关同样不是 Agent 能用的请求
+        let sw = Request::SudoSwitch { entry: "hci-sudo".into(), mode: "only".into() };
+        assert!(!sw.is_usage());
+        assert_eq!(serde_json::to_string(&sw).unwrap(), r#"{"op":"sudo_switch","entry":"hci-sudo","mode":"only"}"#);
+        // 旧服务端的条目没有 sudo 字段：按空（关闭）处理
+        let old: EntryView = serde_json::from_str(
+            r#"{"name":"a","domains":[],"note":"","self_signed":false,"auto_accept_host_key":false,"private_key":false,"created":0,"updated":0}"#,
+        )
+        .unwrap();
+        assert_eq!(old.sudo, "");
         // 旧客户端发来的策略没有 off/open：按"开着、按规则"处理
         let old: RelayPolicyView = serde_json::from_str(r#"{"entry":"or","allow":["GET /v1/x"],"auth":"A: {{secret}}"}"#).unwrap();
         assert!(!old.off && !old.open);

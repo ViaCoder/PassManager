@@ -350,6 +350,16 @@ enum Cmd {
     /// [服务器 root] 中继策略：本机程序经 passmanager run --http 使用凭据时，服务器只放行策略之内的请求
     #[command(subcommand)]
     Relay(RelayCmd),
+    /// [服务器 root] sudo 口令开关（默认关闭）：on 用这个条目登录时，以 sudo 开头的命令代入它的口令；
+    /// only 只作 sudo 口令，不用于登录；off 关闭（sudo 命令原样执行）
+    #[command(after_help = "示例：passmanager sudo only hci-sudo　或　passmanager sudo on web1　或　passmanager sudo off web1")]
+    Sudo {
+        /// on、only 或 off
+        #[arg(value_parser = ["on", "only", "off"])]
+        mode: String,
+        /// 条目名（必须是口令条目，多字段条目要有 password 字段）
+        name: String,
+    },
     /// [服务器 root] 托管证书：用服务器的 ACME 账号与 Cloudflare 令牌为别的主机签发证书，经 SSH 推送并执行安装命令
     #[command(subcommand)]
     Cert(CertCmd),
@@ -842,6 +852,7 @@ fn run_cli() -> ExitCode {
         Some(Cmd::Relay(RelayCmd::Remove { name })) => server::relay_remove(name),
         Some(Cmd::Relay(RelayCmd::On { name })) => server::relay_switch(name, true),
         Some(Cmd::Relay(RelayCmd::Off { name })) => server::relay_switch(name, false),
+        Some(Cmd::Sudo { mode, name }) => server::sudo_switch(name, mode),
         Some(Cmd::Cert(CertCmd::Add(o))) => server::cert_add(o.into_view()),
         Some(Cmd::Cert(CertCmd::List)) => server::cert_list(),
         Some(Cmd::Cert(CertCmd::Remove { domain })) => server::cert_remove(domain),

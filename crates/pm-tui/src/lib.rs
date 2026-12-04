@@ -134,6 +134,7 @@ mod tests {
             ops: vec![],
             alias: String::new(),
             secret_lines: 1,
+            sudo: String::new(),
         }];
         app
     }

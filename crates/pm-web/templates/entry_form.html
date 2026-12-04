@@ -189,6 +189,23 @@
   {% endif %}
 </section>
 {% endif %}
+{% if original and sudo_shown %}
+{# sudo 口令：三个小表单（打开 / 只作 sudo / 关闭），不管之前有没有设置过都能切换；默认关闭 #}
+<section class="card" id="sudo">
+  <div class="card-head">
+    <h2 class="card-title">{{ icon("key") }}sudo 口令</h2>
+    {% if sudo_mode == "on" %}<span class="badge ok">{{ icon("check") }}已打开</span>
+    {% elif sudo_mode == "only" %}<span class="badge info">{{ icon("check") }}只作 sudo 口令</span>
+    {% else %}<span class="badge neutral">已关闭</span>{% endif %}
+    <div class="sudo-switch">
+      {% for m, label in [["on", "打开"], ["only", "只作 sudo"], ["off", "关闭"]] %}{% if m != sudo_mode %}
+      <form method="post" action="/entries/{{ original | urlencode }}/sudo"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="mode" value="{{ m }}"><button class="{% if m == 'off' %}secondary{% endif %}">{% if m == "off" %}{{ icon("x") }}{% else %}{{ icon("check") }}{% endif %}{{ label }}</button></form>
+      {% endif %}{% endfor %}
+    </div>
+  </div>
+  <p class="hint">经 PassManager 执行以 <code>sudo </code> 开头的 SSH 命令时，服务器把口令只交给 sudo，命令本身读不到。{% if sudo_mode == "on" %}现在用这个条目登录时代入它自己的口令。{% elif sudo_mode == "only" %}现在这个条目不用于登录；连到它绑定的主机时（不管用哪个条目登录），sudo 都代入它的口令。{% else %}现在关着，sudo 命令原样执行。打开：用这个条目登录时代入它的口令；只作 sudo：登录用别的条目或私钥，sudo 用这个口令。{% endif %}{% if not sudo_ssh %}打开时会给条目加上 SSH 用途。{% endif %}</p>
+</section>
+{% endif %}
 {% if original and not shown %}
 {# "全部显示"：独立的表单（按钮在上面的密钥区里，经 form 属性提交这里），不会带上主表单里正在输入的内容 #}
 <form id="show-form" method="post" action="/entries/{{ original | urlencode }}/show"><input type="hidden" name="csrf" value="{{ csrf }}"></form>

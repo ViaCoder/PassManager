@@ -8,7 +8,7 @@ use pm_proto::LookupView;
 use pm_vault::{Entry, OP_GIT, OP_HTTP, Payload, domain};
 use url::Url;
 
-use crate::http::{ALIAS_SCHEME, alias_guard, host_string, split_alias, ssh_credentials};
+use crate::http::{ALIAS_SCHEME, alias_guard, host_string, split_alias, ssh_credentials, sudo_available};
 use crate::ssh::{parse_route, parse_target};
 use crate::{ApiErr, err};
 
@@ -175,8 +175,9 @@ fn relay_how(payload: &Payload, e: &Entry, origin: &str, base: &str) -> String {
     )
 }
 
-fn ssh_how(target: &str, has_password: bool) -> String {
-    let sudo = if has_password { "; a command starting with \"sudo \" gets the password automatically" } else { "" };
+/// ssh / scp 的写法；`sudo` 为真时（条目打开了 sudo 开关，或主机有"只作 sudo 口令"的条目）说明 sudo 会自动得到口令。
+fn ssh_how(target: &str, sudo: bool) -> String {
+    let sudo = if sudo { "; a command starting with \"sudo \" gets the password automatically" } else { "" };
     format!(
         "ssh {{\"target\":\"{target}\",\"command\":\"<command>\"}}; scp {{\"source\":\"<local file>\",\"destination\":\"{target}:/<path>\"}}{sudo}"
     )
@@ -247,6 +248,17 @@ fn by_name(payload: &Payload, token: &str, use_: Use) -> Result<LookupView, ApiE
     if !entry.allows(op) {
         return Err(err("OP_NOT_ALLOWED", format!("\"{}\" may not be used for {op} requests", entry.name)));
     }
+    // "只作 sudo 口令"的条目不用于登录：说明它怎样被用到，不给出 名称/user@host 的写法。
+    if op == pm_vault::OP_SSH && payload.sudo_mode(&entry.name) == pm_vault::SudoMode::Only {
+        return Err(err(
+            "BAD_REQUEST",
+            format!(
+                "\"{}\" is only a sudo password and is not used to log in; look up user@host instead - a command starting with \"sudo \" \
+                 gets it automatically",
+                entry.name
+            ),
+        ));
+    }
     if entry.domains.is_empty() {
         return Err(err("DOMAIN_MISMATCH", format!("\"{}\" is not bound to any domain yet", entry.name)));
     }
@@ -297,7 +309,7 @@ fn by_host(payload: &Payload, host: &str, port: u16, use_: Use, name: Option<&st
                 use_: use_.as_str().into(),
                 credentials,
                 fields: vec![],
-                how: ssh_how(&target, pw.is_some()),
+                how: ssh_how(&target, sudo_available(payload, name, host, port)),
             })
         }
     }
@@ -354,10 +366,11 @@ pub fn lookup(payload: &Payload, target: &str, use_: Option<&str>) -> Result<Loo
             let (key, pw) = ssh_credentials(payload, d.name.as_deref(), &d.host, d.port)?;
             let prefix = d.name.as_ref().map(|n| format!("{n}/")).unwrap_or_default();
             let names = key.iter().chain(pw.iter()).map(|e| e.name.clone()).collect();
-            Ok((format!("{prefix}{}@{}", d.user, host_port(&d.host, d.port, 22)), names, pw.is_some()))
+            let sudo = sudo_available(payload, d.name.as_deref(), &d.host, d.port);
+            Ok((format!("{prefix}{}@{}", d.user, host_port(&d.host, d.port, 22)), names, sudo))
         };
         let (jt, mut credentials, _) = hop(&jump)?;
-        let (dt, names, has_pw) = hop(&dest)?;
+        let (dt, names, sudo) = hop(&dest)?;
         credentials.extend(names.into_iter().filter(|n| !credentials.contains(n)).collect::<Vec<_>>());
         let use_ = given.unwrap_or(Use::Ssh);
         return Ok(LookupView {
@@ -365,7 +378,7 @@ pub fn lookup(payload: &Payload, target: &str, use_: Option<&str>) -> Result<Loo
             use_: use_.as_str().into(),
             credentials,
             fields: vec![],
-            how: ssh_how(&format!("{jt}>{dt}"), has_pw),
+            how: ssh_how(&format!("{jt}>{dt}"), sudo),
         });
     }
 
@@ -629,9 +642,13 @@ mod tests {
 
     #[test]
     fn ssh_targets_and_use_inference() {
-        let p = payload();
+        let mut p = payload();
         let v = lookup(&p, "root@198.51.100.254", None).unwrap();
         assert_eq!((v.use_.as_str(), v.credentials.clone()), ("ssh", vec!["init".to_string()]));
+        // sudo 口令开关默认关闭：不提 sudo；打开后才说明
+        assert!(v.how.contains("\"target\":\"root@198.51.100.254\"") && !v.how.contains("sudo"), "{}", v.how);
+        p.set_sudo_mode("init", pm_vault::SudoMode::On);
+        let v = lookup(&p, "root@198.51.100.254", None).unwrap();
         assert!(v.how.contains("\"target\":\"root@198.51.100.254\"") && v.how.contains("sudo"), "{}", v.how);
         assert!(!json(&v).contains("198.51.100.0/24"));
         let v = lookup(&p, "deploy@198.51.100.9:2222", Some("scp")).unwrap();
@@ -679,9 +696,29 @@ mod tests {
     }
 
     /// 跳板路由：两跳各自查凭据，how 写完整路由；任何一跳没有凭据就报那一跳的错误。
+    /// 登录条目和"只作 sudo 口令"的条目绑定同一台主机：标成只作 sudo 之前两条同样具体，报 AMBIGUOUS；
+    /// 标成之后登录只用登录条目，sudo 自动代入；指名用 sudo 专用条目登录或按名字查它都说明它只作 sudo。
+    #[test]
+    fn sudo_only_entry_is_not_a_login() {
+        let mut p = Payload::default();
+        p.entries.push(entry("login", "LOGINPW", &["203.0.113.9"], &["ssh"]));
+        p.entries.push(entry("hci-sudo", "SUDOPW", &["203.0.113.9"], &["ssh"]));
+        assert_eq!(lookup(&p, "203.0.113.9", Some("ssh")).unwrap_err().code, "AMBIGUOUS");
+        p.set_sudo_mode("hci-sudo", pm_vault::SudoMode::Only);
+        let v = lookup(&p, "deploy@203.0.113.9", None).unwrap();
+        assert_eq!(v.credentials, vec!["login".to_string()]);
+        assert!(v.how.contains("\"target\":\"deploy@203.0.113.9\"") && v.how.contains("sudo"), "{}", v.how);
+        assert_eq!(lookup(&p, "hci-sudo/deploy@203.0.113.9", None).unwrap_err().code, "BAD_REQUEST");
+        assert_eq!(lookup(&p, "{{hci-sudo}}", Some("ssh")).unwrap_err().code, "BAD_REQUEST");
+        // 指名登录条目时同样代入 sudo 专用条目的口令
+        assert!(lookup(&p, "login/deploy@203.0.113.9", None).unwrap().how.contains("sudo"));
+        assert!(!json(&lookup(&p, "deploy@203.0.113.9", None).unwrap()).contains("SUDOPW"));
+    }
+
     #[test]
     fn jump_route() {
-        let p = payload();
+        let mut p = payload();
+        p.set_sudo_mode("init", pm_vault::SudoMode::On);
         let v = lookup(&p, "root@198.51.100.254>deploy@198.51.100.9:2222", None).unwrap();
         assert_eq!((v.use_.as_str(), v.credentials.clone()), ("ssh", vec!["init".to_string()]), "两跳同一条目只列一次");
         assert_eq!(v.target, "198.51.100.254:22>198.51.100.9:2222", "与单跳一样，target 总带端口");

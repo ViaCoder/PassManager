@@ -582,6 +582,37 @@ mod tests {
             ((true, false), (false, true), (false, false))
         );
         assert_eq!((back.via_client.len(), back.otp.len(), back.relay.len()), (1, 1, 1));
+        // v8 的字节与 rc.34 写的完全相同（整个旧载荷结构），回退到 rc.34 照常能打开。
+        let old8 = crate::model::PayloadV8 {
+            entries: p.entries.clone(),
+            pins: p.pins.clone(),
+            settings: p.settings.clone(),
+            aliases: p.aliases.clone(),
+            relay: p.relay.clone(),
+            managed_certs: p.managed_certs.clone(),
+            otp: p.otp.clone(),
+            via_client: p.via_client.clone(),
+            relay_switch: p.relay_switch.clone(),
+        };
+        let b8 = postcard::to_allocvec(&old8).unwrap();
+        assert_eq!(&v8[9..9 + b8.len()], b8.as_slice());
+        // 有打开的 sudo 口令开关：写 v9，读回开关和其余字段；关闭的条目不留记录，库回到 v8。
+        p.set_sudo_mode("pw", SudoMode::On);
+        p.set_sudo_mode("only-pw", SudoMode::Only);
+        let v9 = format::encode_payload(&p).unwrap();
+        assert_eq!(&v9[4..9], format::PAYLOAD_V9_MAGIC);
+        let back = format::decode_payload(&v9).unwrap();
+        assert_eq!(back.sudo_switch, p.sudo_switch);
+        assert_eq!((back.sudo_mode("pw"), back.sudo_mode("only-pw"), back.sudo_mode("z")), (SudoMode::On, SudoMode::Only, SudoMode::Off));
+        assert_eq!((back.relay_switch.len(), back.via_client.len(), back.otp.len(), back.relay.len()), (2, 1, 1, 1));
+        p.rename_sudo_switch("only-pw", "only2");
+        assert_eq!((p.sudo_mode("only-pw"), p.sudo_mode("only2")), (SudoMode::Off, SudoMode::Only));
+        p.set_sudo_mode("only2", SudoMode::On);
+        assert_eq!((p.sudo_mode("only2"), p.sudo_switch.len()), (SudoMode::On, 2), "改用法时替换原来那一行，不重复");
+        p.set_sudo_mode("pw", SudoMode::Off);
+        p.set_sudo_mode("only2", SudoMode::Off);
+        assert!(p.sudo_switch.is_empty());
+        assert_eq!(&format::encode_payload(&p).unwrap()[4..9], format::PAYLOAD_V8_MAGIC);
         p.rename_relay_switch("x", "x2");
         assert_eq!((p.relay_switch("x"), p.relay_switch("x2")), ((false, false), (true, false)));
         p.set_relay_switch("x2", false, false);
@@ -948,6 +979,17 @@ mod tests {
         assert_eq!(auto_name(&d(&["::1"]), &[]), "--1");
         assert_eq!(auto_name(&d(&["198.51.100.5"]), &[]), "198.51.100.5");
         assert!(validate_name("secret").is_err());
+    }
+
+    /// sudo 用法的名字：off、on、only 往返，不分大小写，别的写法不认。
+    #[test]
+    fn sudo_mode_names_round_trip() {
+        for m in [SudoMode::Off, SudoMode::On, SudoMode::Only] {
+            assert_eq!(SudoMode::parse(m.as_str()), Some(m));
+        }
+        assert_eq!(SudoMode::parse(" ONLY "), Some(SudoMode::Only));
+        assert_eq!(SudoMode::parse("yes"), None);
+        assert_eq!(SudoMode::parse(""), None);
     }
 
     #[test]

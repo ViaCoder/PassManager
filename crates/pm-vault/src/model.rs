@@ -424,6 +424,7 @@ impl From<PayloadV2> for Payload {
             otp: Vec::new(),
             via_client: Vec::new(),
             relay_switch: Vec::new(),
+            sudo_switch: Vec::new(),
         }
     }
 }
@@ -449,6 +450,7 @@ impl From<PayloadV3> for Payload {
             otp: Vec::new(),
             via_client: Vec::new(),
             relay_switch: Vec::new(),
+            sudo_switch: Vec::new(),
         }
     }
 }
@@ -475,6 +477,7 @@ impl From<PayloadV4> for Payload {
             otp: Vec::new(),
             via_client: Vec::new(),
             relay_switch: Vec::new(),
+            sudo_switch: Vec::new(),
         }
     }
 }
@@ -502,6 +505,7 @@ impl From<PayloadV5> for Payload {
             otp: Vec::new(),
             via_client: Vec::new(),
             relay_switch: Vec::new(),
+            sudo_switch: Vec::new(),
         }
     }
 }
@@ -532,6 +536,7 @@ impl From<PayloadV1> for Payload {
             otp: Vec::new(),
             via_client: Vec::new(),
             relay_switch: Vec::new(),
+            sudo_switch: Vec::new(),
         }
     }
 }
@@ -553,6 +558,79 @@ pub struct Payload {
     pub via_client: Vec<ViaClientHost>,
     /// 中继开关（每个条目最多一行，只记关闭或不限制路径）。v8 新增（rc.34）。
     pub relay_switch: Vec<crate::relay::RelaySwitch>,
+    /// sudo 口令开关（每个条目最多一行，只记打开的条目；没有这一行就是关闭）。v9 新增（rc.35）。
+    pub sudo_switch: Vec<SudoSwitch>,
+}
+
+/// v8 载荷（0.3.11-rc.34 起，有中继开关时写入），只用于读取：比 v9 少了 sudo 口令开关。
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct PayloadV8 {
+    pub entries: Vec<Entry>,
+    pub pins: Vec<Pin>,
+    pub settings: Settings,
+    pub aliases: Vec<Alias>,
+    pub relay: Vec<crate::relay::RelayPolicy>,
+    pub managed_certs: Vec<crate::managed_cert::ManagedCert>,
+    pub otp: Vec<crate::otp::OtpAccount>,
+    pub via_client: Vec<ViaClientHost>,
+    pub relay_switch: Vec<crate::relay::RelaySwitch>,
+}
+
+impl From<PayloadV8> for Payload {
+    fn from(p: PayloadV8) -> Self {
+        Self {
+            entries: p.entries,
+            pins: p.pins,
+            settings: p.settings,
+            aliases: p.aliases,
+            relay: p.relay,
+            managed_certs: p.managed_certs,
+            otp: p.otp,
+            via_client: p.via_client,
+            relay_switch: p.relay_switch,
+            sudo_switch: Vec::new(),
+        }
+    }
+}
+
+/// 条目的 sudo 口令用法（网页上设置，默认关闭）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SudoMode {
+    /// 关闭：以 sudo 开头的命令原样执行，不代入口令。
+    Off,
+    /// 打开：用这个条目登录时，以 sudo 开头的命令代入它自己的口令。
+    On,
+    /// 只作 sudo 口令：不用于登录；连到它绑定的主机时，以 sudo 开头的命令代入它的口令。
+    Only,
+}
+
+impl SudoMode {
+    /// 写在请求和命令行里的名字：off、on、only。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SudoMode::Off => "off",
+            SudoMode::On => "on",
+            SudoMode::Only => "only",
+        }
+    }
+
+    /// 从 off、on、only 解析（不分大小写）；别的写法返回 None。
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "off" => Some(SudoMode::Off),
+            "on" => Some(SudoMode::On),
+            "only" => Some(SudoMode::Only),
+            _ => None,
+        }
+    }
+}
+
+/// sudo 口令开关的一行（v9）：只记打开的条目，`only` 为真表示只作 sudo 口令、不用于登录。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SudoSwitch {
+    /// 条目的引用名。
+    pub entry: String,
+    pub only: bool,
 }
 
 /// v7 载荷（0.3.11-rc.26 起，有经客户端连接的主机时写入），只用于读取：比 v8 少了中继开关。
@@ -580,6 +658,7 @@ impl From<PayloadV7> for Payload {
             otp: p.otp,
             via_client: p.via_client,
             relay_switch: Vec::new(),
+            sudo_switch: Vec::new(),
         }
     }
 }
@@ -618,6 +697,7 @@ impl From<PayloadV6> for Payload {
             otp: p.otp,
             via_client: Vec::new(),
             relay_switch: Vec::new(),
+            sudo_switch: Vec::new(),
         }
     }
 }
@@ -649,6 +729,30 @@ impl Payload {
     /// 条目改名时把中继开关一起改名。
     pub fn rename_relay_switch(&mut self, old: &str, new: &str) {
         for s in self.relay_switch.iter_mut().filter(|s| s.entry == old) {
+            s.entry = new.to_string();
+        }
+    }
+
+    /// 条目的 sudo 口令用法；没有记录时是关闭。
+    pub fn sudo_mode(&self, entry: &str) -> SudoMode {
+        match self.sudo_switch.iter().find(|s| s.entry == entry) {
+            Some(s) if s.only => SudoMode::Only,
+            Some(_) => SudoMode::On,
+            None => SudoMode::Off,
+        }
+    }
+
+    /// 设置条目的 sudo 口令用法：关闭时删掉这一行，库就照旧写成低版本。
+    pub fn set_sudo_mode(&mut self, entry: &str, mode: SudoMode) {
+        self.sudo_switch.retain(|s| s.entry != entry);
+        if mode != SudoMode::Off {
+            self.sudo_switch.push(SudoSwitch { entry: entry.to_string(), only: mode == SudoMode::Only });
+        }
+    }
+
+    /// 条目改名时把 sudo 口令开关一起改名。
+    pub fn rename_sudo_switch(&mut self, old: &str, new: &str) {
+        for s in self.sudo_switch.iter_mut().filter(|s| s.entry == old) {
             s.entry = new.to_string();
         }
     }

@@ -325,6 +325,12 @@ mod tests {
         }
         assert!(parse(&["PassManager", "relay", "set", "--name", "or"]).is_err(), "没有 --allow");
         assert!(parse(&["PassManager", "relay", "remove", "--name", "or"]).is_ok() && parse(&["PassManager", "relay", "list"]).is_ok());
+        // sudo 口令开关：on、only、off 之一加条目名
+        match parse(&["PassManager", "sudo", "only", "hci-sudo"]).unwrap().cmd {
+            Some(crate::Cmd::Sudo { mode, name }) => assert_eq!((mode.as_str(), name.as_str()), ("only", "hci-sudo")),
+            _ => panic!("sudo"),
+        }
+        assert!(parse(&["PassManager", "sudo", "maybe", "x"]).is_err() && parse(&["PassManager", "sudo", "on"]).is_err());
         assert!(parse(&["PassManager", "run"]).is_err(), "run 必须带命令");
         assert!(parse(&["PassManager", "git-proxy", "--install", "--uninstall"]).is_err());
         assert!(parse(&["PassManager", "git-proxy", "--uninstall", "--host", "x"]).is_err());

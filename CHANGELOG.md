@@ -4,6 +4,38 @@ English | [简体中文](CHANGELOG.zh-CN.md)
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.3.11-rc.35] - 2026-12-05
+
+### Fixed
+
+- **sudo through `passmanager ssh` works again.** rc.34 handed the password to `sudo -k -S -v` and then ran the command
+  with `sudo -n`, but `-k` stops sudo from caching the authentication, so the second step always failed with "sudo: a
+  password is required". The wrapper now calls sudo once: `sudo -k -S -p ''` reads the password from stdin and runs
+  the command, whose own stdin is `/dev/null`, so the command still cannot read the password (also under NOPASSWD or as
+  root). It no longer depends on the credential cache, works with `timestamp_timeout=0` and with sudo-rs 0.2.5 or newer (older sudo-rs lacks `-p`), and leaves no
+  reusable sudo ticket behind. A new CI job checks it with real sudo and sudo-rs in throwaway Debian 13 and Ubuntu 24.04
+  containers, with the rc.34 wrapper as a control that must fail.
+
+### Added
+
+- **A sudo password switch on the entry edit page.** Every entry with a password (or a `password` field) has a "sudo
+  口令" card with three states that can be switched at any time: off, on (commands starting with `sudo ` get this
+  entry's password when it is used to log in) and sudo-only (the entry is never used to log in; whichever credential
+  logs in to a host it is bound to, `sudo` gets its password). A sudo-only entry wins over the login entry's own
+  password, no longer makes lookup report AMBIGUOUS next to the login entry, and naming it as the login credential is
+  refused with an explanation. The entries list shows the state, lookup mentions automatic sudo only when it will
+  happen, and root can do the same with `passmanager sudo on|only|off <entry>`.
+
+### Changed
+
+- **Automatic sudo is off by default.** Existing password entries no longer hand their password to `sudo` until the
+  switch is turned on (in rc.34 this did not work anyway).
+
+### Compatibility
+
+- The vault payload is written as v9 only while some entry has its sudo switch on; otherwise the earlier version is
+  written as before. A v9 vault cannot be opened by rc.34 or older, so keep a backup before rolling back.
+
 ## [0.3.11-rc.34] - 2026-12-04
 
 ### Added

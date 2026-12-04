@@ -55,7 +55,7 @@ On the "Agent 接入" (Agents) tab, select your agent and press Enter to connect
 |---|---|---|
 | `lookup` | `PassManager lookup https://api.github.com/user` | Call first: shows only the credential for this one target and a ready-to-copy call (`how`); nothing about other entries, no notes |
 | `http` | `PassManager http https://api.github.com/user -H 'Authorization: Bearer {{secret}}'` | Write `{{secret}}` where a credential belongs (a credential header, or the whole value of a key/token parameter or field); the secret for the URL's host is filled in. HTTPS only |
-| `ssh` | `PassManager ssh deploy@db1.example.com 'sudo systemctl restart nginx'` | Logs in with the stored password or private key; commands starting with `sudo` get the sudo password automatically |
+| `ssh` | `PassManager ssh deploy@db1.example.com 'sudo systemctl restart nginx'` | Logs in with the stored password or private key; commands starting with `sudo` get the sudo password automatically once the entry's sudo switch is on (web UI or `passmanager sudo on\|only\|off <entry>`; off by default) |
 | `scp` | `PassManager scp ./app.conf deploy@db1.example.com:/etc/app.conf` | Write the remote side as `user@host:/path`; downloaded content is redacted |
 
 - The CLI accepts common forms: `http` supports curl's `-X`, `-H`, `-d`/`--data-raw`, `-d @file`, `--json`; `ssh` supports `-p`, `-l`, `ssh://user@host:port`; `scp` supports `-P`.
@@ -100,7 +100,10 @@ What else 0.2.0 adds on top of `http` / `ssh` / `scp`:
 
 - **Multi-field entries**: `passmanager import --name mail --ops http --fields username,password` (one value per line). Use `{{mail.username}}`,
   `{{mail.password}}`, or `{{password}}` when only one entry matches the host; `{{secret}}` keeps meaning the single value of a
-  single-value entry. `sudo` uses the `password` field. Agents only ever see field *names*.
+  single-value entry. `sudo` uses the `password` field (with the sudo switch on). Agents only ever see field *names*.
+- **sudo passwords**: each entry with a password has a "sudo 口令" switch on its edit page: off (default), on (its own
+  password goes to `sudo` when it logs in) or sudo-only (never used to log in; `sudo` on a host it is bound to gets its
+  password whichever credential logs in). The password goes only to sudo; the command itself reads `/dev/null`.
 - **SSH keys**: `--kind ssh-key` stores an unencrypted OpenSSH/PEM private key (ECDSA P-384, Ed25519, RSA). Only the public
   fingerprint is shown. Public-key login is used for key entries and works with hardened sshd profiles
   (`mlkem768x25519-sha256` / `ecdh-sha2-nistp384`, `aes256-gcm@openssh.com`, `hmac-sha2-512-etm@openssh.com`, `AuthenticationMethods publickey`). RSA keys sign with `rsa-sha2-512` (or `rsa-sha2-256` when the server

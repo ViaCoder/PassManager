@@ -4,8 +4,9 @@
 //! - 认证：同一主机同时匹配私钥条目与口令条目时，先用私钥（公钥认证，ecdsa-sha2-nistp384 / ed25519 / rsa 等）；
 //!   失败且服务器仍提供 password / keyboard-interactive 时，才用口令条目（先 password，再 keyboard-interactive）。
 //!   多字段条目使用名为 `password` 的字段。
-//! - `sudo=true`：只在有口令条目时生效。口令只交给 sudo 自己（`sudo -v` 从 stdin 读一行），命令随后以 `sudo -n` 执行，
-//!   它的 stdin 是 /dev/null：免口令的 sudo 或 root 账号不读口令时，口令也不会落进命令的输入。只有私钥时 `sudo` 命令原样执行。
+//! - sudo：命令以 `sudo ` 开头、条目打开了 sudo 开关（或主机有"只作 sudo 口令"的条目）时，口令只交给 sudo 自己
+//!   （`sudo -k -S` 从 stdin 读一行后直接执行命令），命令的 stdin 是 /dev/null：免口令的 sudo 或 root 账号不读口令时，
+//!   口令也不会落进命令的输入。没有可用的口令时 `sudo` 命令原样执行。见 `SUDO_WRAP`。
 //! - 算法偏好：密钥交换优先 mlkem768x25519-sha256（后量子混合），其次 ecdh-sha2-nistp384，再兼容 curve25519；
 //!   加密优先 aes256-gcm@openssh.com；主机密钥与公钥认证支持 ecdsa-sha2-nistp384。
 //!   （russh 不支持 sntrup761x25519-sha512，对只提供它与 nistp384 的旧主机会协商 ecdh-sha2-nistp384。）
@@ -339,23 +340,27 @@ pub(crate) fn shell_quote(s: &str) -> String {
 }
 
 /// sudo 的包装脚本（经 `sh -c 脚本 pm-sudo 命令` 执行，`$1` 是命令）：
-/// 1. 读出第一行（口令），经管道交给 `sudo -k -S -p '' -v`：只验证并缓存这次认证，不执行任何命令；
-/// 2. 用 `sudo -n` 执行命令，stdin 是 /dev/null：即使 sudo 不需要口令（NOPASSWD 或本来就是 root），命令也读不到口令；
-/// 3. 结束后 `sudo -k` 作废缓存的认证，退出码与命令相同。printf 是 sh 的内建命令，口令不会出现在进程参数里。
-const SUDO_WRAP: &str = r#"IFS= read -r p; printf '%s\n' "$p" | sudo -k -S -p '' -v; s=$?; unset p; [ "$s" -eq 0 ] || exit "$s"; sudo -n -- sh -c "$1" </dev/null; s=$?; sudo -k; exit "$s""#;
+/// 1. 读出第一行（口令），经管道交给 `sudo -k -S -p ''`，sudo 验证后直接执行命令。只调用一次 sudo，不靠认证缓存：
+///    `-k` 让 sudo 不用也不更新缓存（`man sudo`："will not update the user's cached credentials"），
+///    所以执行完不留可复用的认证，`timestamp_timeout=0` 的主机也照常工作。
+///    rc.34 先 `sudo -k -S -v` 再 `sudo -n` 执行：`-k` 让第一步不写缓存，第二步总是报 "a password is required"。
+/// 2. sudo 执行的 sh 先把自己的 stdin 换成 /dev/null，再执行命令：sudo 不需要口令时（NOPASSWD 或本来就是 root）
+///    口令留在管道里，命令也读不到。
+/// 3. 退出码与命令相同；口令错误时是 sudo 的退出码，命令不执行。printf 是 sh 的内建命令，口令不会出现在进程参数里。
+const SUDO_WRAP: &str = r#"IFS= read -r p; printf '%s\n' "$p" | sudo -k -S -p '' -- sh -c 'exec </dev/null; exec sh -c "$1"' pm-sudo "$1"; s=$?; unset p; exit "$s""#;
 
 /// 远端要执行的命令行（`sudo` 为真时套上 `SUDO_WRAP`）。
 fn command_line(command: &str, sudo: bool) -> String {
     if sudo { format!("sh -c {} pm-sudo {}", shell_quote(SUDO_WRAP), shell_quote(command)) } else { command.to_string() }
 }
 
-/// 执行命令。
-pub async fn exec(handle: &Handle<Checker>, t: &Target, command: &str, sudo: bool, redactor: &Redactor) -> Result<SshResult, ApiErr> {
+/// 执行命令。`sudo` 是要交给 sudo 的口令：有值时命令套上 `SUDO_WRAP`，口令一行写进 stdin。
+pub async fn exec(handle: &Handle<Checker>, command: &str, sudo: Option<&str>, redactor: &Redactor) -> Result<SshResult, ApiErr> {
     let mut ch = handle.channel_open_session().await.map_err(|e| err("UPSTREAM_ERROR", format!("open channel: {e}")))?;
-    let cmd = command_line(command, sudo);
+    let cmd = command_line(command, sudo.is_some());
     ch.exec(true, cmd.as_bytes()).await.map_err(|e| err("UPSTREAM_ERROR", format!("exec: {e}")))?;
-    if sudo {
-        let line = Zeroizing::new(format!("{}\n", t.secret.as_str()));
+    if let Some(pw) = sudo {
+        let line = Zeroizing::new(format!("{pw}\n"));
         let _ = ch.data_bytes(line.as_bytes().to_vec()).await;
     }
     let _ = ch.eof().await;
@@ -513,8 +518,10 @@ mod tests {
         assert!(Target::from_entries(Some(&key), None, "host.example.com", 22, "root").secret.is_empty());
     }
 
-    /// sudo 的口令只交给 sudo：用一个假的 sudo（-v 时按 MODE 读或不读口令，-n 时执行命令）跑真正的包装脚本。
+    /// sudo 的口令只交给 sudo：用一个假的 sudo 跑真正的包装脚本。假 sudo 照真 sudo 的规则：`-S` 从 stdin 读一行口令，
+    /// 带 `-k` 时不记认证缓存，所以 `-n` 永远拿不到缓存（MODE=pw 时报 "a password is required"）；MODE=nopw 时不读口令。
     /// 不管 sudo 读不读口令，命令自己读 stdin 都只能读到空；口令错误时命令不执行；退出码原样返回。
+    /// rc.34 的包装（先 -v 再 -n）在这个假 sudo 上失败，说明测试抓得到那个错误。
     #[cfg(unix)]
     #[test]
     fn sudo_wrap_keeps_password_from_command() {
@@ -524,35 +531,65 @@ mod tests {
         let fake = dir.path().join("sudo");
         std::fs::write(
             &fake,
-            "#!/bin/sh\ncase \"$*\" in\n*-v*) if [ \"$MODE\" = pw ]; then IFS= read -r x; [ \"$x\" = right ] || exit 1; fi; exit 0;;\n\
-             -k) exit 0;;\n-n*) shift 2; exec \"$@\";;\nesac\nexit 9\n",
+            concat!(
+                "#!/bin/sh\n",
+                "S=; N=; V=\n",
+                "while [ $# -gt 0 ]; do case \"$1\" in -k) ;; -S) S=1;; -n) N=1;; -v) V=1;; -p) shift;; --) shift; break;; *) break;; esac; shift; done\n",
+                "if [ \"$MODE\" = pw ]; then\n",
+                "  if [ -n \"$N\" ]; then echo 'sudo: a password is required' >&2; exit 1; fi\n",
+                "  [ -n \"$S\" ] || { echo 'sudo: a terminal is required' >&2; exit 1; }\n",
+                "  IFS= read -r x || x=\n",
+                "  [ \"$x\" = right ] || { echo 'Sorry, try again.' >&2; exit 1; }\n",
+                "fi\n",
+                "[ -n \"$V\" ] && exit 0\n",
+                "[ $# -gt 0 ] || exit 0\n",
+                "exec \"$@\"\n",
+            ),
         )
         .unwrap();
         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
         let path = format!("{}:{}", dir.path().display(), std::env::var("PATH").unwrap_or_default());
         // 像 exec 一样：命令行交给 sh，口令一行写进 stdin，然后关闭
-        let run = |mode: &str, pw: &str, cmd: &str| {
+        let run_line = |line: &str, mode: &str, pw: &str| {
             let mut c = std::process::Command::new("sh")
-                .args(["-c", &command_line(cmd, true)])
+                .args(["-c", line])
                 .env("PATH", &path)
                 .env("MODE", mode)
                 .stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
                 .spawn()
                 .unwrap();
-            c.stdin.take().unwrap().write_all(format!("{pw}\n").as_bytes()).unwrap();
+            let _ = c.stdin.take().unwrap().write_all(format!("{pw}\n").as_bytes());
             let o = c.wait_with_output().unwrap();
-            (o.status.code(), String::from_utf8_lossy(&o.stdout).to_string())
+            (o.status.code(), String::from_utf8_lossy(&o.stdout).to_string(), String::from_utf8_lossy(&o.stderr).to_string())
         };
-        // 免口令（NOPASSWD 或 root）与要口令：命令都读不到口令
+        let run = |mode: &str, pw: &str, cmd: &str| {
+            let (code, out, _) = run_line(&command_line(cmd, true), mode, pw);
+            (code, out)
+        };
+        // 免口令（NOPASSWD 或 root）与要口令：命令都执行，且读不到口令
         for mode in ["nopw", "pw"] {
             assert_eq!(run(mode, "right", "cat; echo end"), (Some(0), "end\n".into()), "{mode}");
             assert_eq!(run(mode, "right", "rev"), (Some(0), String::new()), "{mode}");
+            assert_eq!(run(mode, "right", "id >/dev/null && echo ok"), (Some(0), "ok\n".into()), "{mode}");
         }
-        // 口令错误：命令不执行，返回 sudo 的退出码
-        assert_eq!(run("pw", "wrong", "echo ran"), (Some(1), String::new()));
+        // 口令错误：命令不执行，返回 sudo 的退出码，sudo 的提示照常出现在 stderr
+        let (code, out, errs) = run_line(&command_line("echo ran", true), "pw", "wrong");
+        assert_eq!((code, out.as_str()), (Some(1), ""));
+        assert!(errs.contains("Sorry, try again."), "{errs}");
         // 退出码与命令相同；命令里的引号原样保留
         assert_eq!(run("nopw", "right", "echo 'a b'; exit 7"), (Some(7), "a b\n".into()));
+        assert_eq!(run("pw", "right", "echo 'a b'; exit 7"), (Some(7), "a b\n".into()));
+        // 对照：rc.34 的包装（-k -v 之后 -n）在要口令时报 "a password is required"，命令不执行
+        let rc34 = r#"IFS= read -r p; printf '%s\n' "$p" | sudo -k -S -p '' -v; s=$?; unset p; [ "$s" -eq 0 ] || exit "$s"; sudo -n -- sh -c "$1" </dev/null; s=$?; sudo -k; exit "$s""#;
+        let old = format!("sh -c {} pm-sudo {}", shell_quote(rc34), shell_quote("echo ran"));
+        let (code, out, errs) = run_line(&old, "pw", "right");
+        assert_eq!((code, out.as_str()), (Some(1), ""));
+        assert!(errs.contains("a password is required"), "{errs}");
+        // 新包装只调用一次 sudo，不用 -n 或 -v（不靠认证缓存）
+        assert_eq!(SUDO_WRAP.matches("| sudo ").count(), 1, "只调用一次 sudo（pm-sudo 只是 $0 的名字）");
+        assert!(!SUDO_WRAP.contains(" -n") && !SUDO_WRAP.contains(" -v"));
         // 不用 sudo 时命令原样
         assert_eq!(command_line("uptime", false), "uptime");
     }

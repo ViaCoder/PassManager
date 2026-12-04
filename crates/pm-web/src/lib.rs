@@ -460,6 +460,7 @@ pub fn router(st: St) -> Router {
         .route("/entries/{name}/relay", post(relay_save))
         .route("/entries/{name}/relay/delete", post(relay_delete))
         .route("/entries/{name}/relay/switch", post(relay_switch))
+        .route("/entries/{name}/sudo", post(sudo_switch))
         .route("/otp", get(otp::list))
         .route("/otp/import", get(otp::import_page).post(otp::import).layer(axum::extract::DefaultBodyLimit::max(otp::IMPORT_LIMIT)))
         // 账户放在 /otp/a/ 下：账户名叫 import 也不会和导入页冲突
@@ -798,6 +799,9 @@ fn done_text(code: Option<&str>) -> Option<&'static str> {
         "relay-deleted" => "中继策略已删除，这个凭据不能再经 passmanager run --http 使用。",
         "relay-on" => "中继已打开。没有写允许的请求时不限制路径，管理凭据或账号的路径仍然拒绝。",
         "relay-off" => "中继已关闭，策略保留，再打开时照旧生效。",
+        "sudo-on" => "sudo 口令已打开：用这个条目登录时，以 sudo 开头的命令自动代入它的口令。",
+        "sudo-only" => "已设为只作 sudo 口令：它不再用于登录，连到它绑定的主机时，以 sudo 开头的命令自动代入它的口令。",
+        "sudo-off" => "sudo 口令已关闭：以 sudo 开头的命令原样执行。",
         "renamed" => "已改名。",
         "revoked" => "令牌已吊销，立即失效。",
         "cancelled" => "注册码已作废。",
@@ -1239,6 +1243,10 @@ async fn edit_page(
     // 策略表单只在条目允许 HTTP 或已经有策略时显示
     let relay_shown = !e.private_key;
     let relay_http = e.ops.iter().any(|o| o == "http");
+    // sudo 口令卡片：有口令的条目都显示（单值口令，或有 password 字段的多字段条目），开关随时可切换；默认关闭
+    let sudo_shown = !e.private_key && (e.fields.is_empty() || e.fields.iter().any(|f| f == "password"));
+    let sudo_mode = if e.sudo.is_empty() { "off".to_string() } else { e.sudo.clone() };
+    let sudo_ssh = e.ops.iter().any(|o| o == "ssh");
     let (relay, relay_error) = match relay {
         Some((form, message)) => (form, Some(message)),
         None => {
@@ -1252,7 +1260,7 @@ async fn edit_page(
         "entry_form.html",
         context! {
             form => sv(form), original => e.name, public_key => e.public_key, shown => shown.is_some(), shown_secret, shown_values,
-            relay => sv(relay), relay_shown, relay_http, relay_error, ..flash
+            relay => sv(relay), relay_shown, relay_http, relay_error, sudo_shown, sudo_mode, sudo_ssh, ..flash
         },
     )
 }
@@ -1414,6 +1422,34 @@ async fn relay_switch(
     match call::<RelayPolicyView>(&st, Req::RelaySwitch { entry: name.clone(), on }).await {
         Ok(_) => done(&format!("/entries/{}/edit", urlenc(&name)), if on { "relay-on" } else { "relay-off" }),
         Err(e) => message(&st, Some(&c), StatusCode::BAD_REQUEST, "无法切换中继", &err_text(&e)),
+    }
+}
+
+/// sudo 口令开关：`mode` 是 on、only 或 off，不管之前有没有设置过都能切换；回到编辑页的 sudo 卡片。
+async fn sudo_switch(
+    State(st): State<St>,
+    h: HeaderMap,
+    conn: Option<Extension<ConnInfo>>,
+    Path(name): Path<String>,
+    Form(f): Form<HashMap<String, String>>,
+) -> Response {
+    let c = match require_post(&st, &h, &conn, &f) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    let mode = f.get("mode").cloned().unwrap_or_default();
+    match call::<pm_proto::SudoSwitchView>(&st, Req::SudoSwitch { entry: name.clone(), mode }).await {
+        Ok(v) => done(&format!("/entries/{}/edit", urlenc(&name)), sudo_done_code(&v.mode)),
+        Err(e) => message(&st, Some(&c), StatusCode::BAD_REQUEST, "无法切换 sudo 口令", &err_text(&e)),
+    }
+}
+
+/// 切换后页面顶部提示的代码。
+fn sudo_done_code(mode: &str) -> &'static str {
+    match mode {
+        "on" => "sudo-on",
+        "only" => "sudo-only",
+        _ => "sudo-off",
     }
 }
 

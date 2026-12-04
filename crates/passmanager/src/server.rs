@@ -488,6 +488,30 @@ pub fn relay_switch(name: String, on: bool) -> ExitCode {
     }
 }
 
+/// sudo 口令开关的文字形式（`passmanager sudo` 的输出）。
+pub fn sudo_text(v: &pm_proto::SudoSwitchView) -> String {
+    let how = match v.mode.as_str() {
+        "on" => "已打开：用这个条目登录时，以 sudo 开头的命令自动代入它的口令",
+        "only" => "只作 sudo 口令：不用于登录；连到它绑定的主机时，以 sudo 开头的命令自动代入它的口令",
+        _ => "已关闭：以 sudo 开头的命令原样执行",
+    };
+    format!("{}：{how}", v.entry)
+}
+
+/// `passmanager sudo on|only|off <条目>`
+pub fn sudo_switch(name: String, mode: String) -> ExitCode {
+    if let Err(e) = need_root(&layout()) {
+        return fail(e);
+    }
+    match root_call::<pm_proto::SudoSwitchView>(Request::SudoSwitch { entry: name, mode }) {
+        Ok(v) => {
+            println!("{}", sudo_text(&v));
+            ExitCode::SUCCESS
+        }
+        Err(e) => fail(e),
+    }
+}
+
 /// `passmanager relay remove`
 pub fn relay_remove(name: String) -> ExitCode {
     if let Err(e) = need_root(&layout()) {
@@ -1000,6 +1024,14 @@ pub fn import_cert(chain: &Path, key: &Path) -> ExitCode {
 mod tests {
     use super::*;
     use pm_platform::seal::linux::SystemdCredsSealer;
+
+    #[test]
+    fn sudo_text_names_each_mode() {
+        let t = |m: &str| sudo_text(&pm_proto::SudoSwitchView { entry: "hci-sudo".into(), mode: m.into() });
+        assert!(t("on").starts_with("hci-sudo：已打开"));
+        assert!(t("only").contains("只作 sudo 口令") && t("only").contains("不用于登录"));
+        assert!(t("off").contains("已关闭") && t("").contains("已关闭"));
+    }
 
     #[test]
     fn relay_text_shows_the_switch_state() {

@@ -88,16 +88,16 @@ fn tail(s: &str, lines: usize) -> String {
 
 /// 投递一张证书：建目录 → 上传 pem/key（0600）→ 执行安装命令 → 删掉两个文件（无论成败）。
 async fn deliver(shared: &Shared, c: &ManagedCert, chain: &str, key: &str) -> Result<(), String> {
-    let (session, t, redactor) = shared.ssh_session(&c.target).await.map_err(|e| format!("连接 {}：{}", c.target, e.message))?;
+    let (session, _, redactor) = shared.ssh_session(&c.target).await.map_err(|e| format!("连接 {}：{}", c.target, e.message))?;
     let (pem_path, key_path) = pm_vault::managed_cert::remote_paths(c);
     let run = async {
-        let r = ssh::exec(&session.handle, &t, &mkdir_command(&c.dir), false, &redactor).await.map_err(|e| e.message)?;
+        let r = ssh::exec(&session.handle, &mkdir_command(&c.dir), None, &redactor).await.map_err(|e| e.message)?;
         if r.exit_code != Some(0) {
             return Err(format!("建目录失败（退出码 {:?}）：{}", r.exit_code, tail(&r.stderr, 2)));
         }
         ssh::upload_mode(&session.handle, &pem_path, chain.as_bytes(), 0o600).await.map_err(|e| e.message)?;
         ssh::upload_mode(&session.handle, &key_path, key.as_bytes(), 0o600).await.map_err(|e| e.message)?;
-        let r = ssh::exec(&session.handle, &t, &c.after, false, &redactor).await.map_err(|e| e.message)?;
+        let r = ssh::exec(&session.handle, &c.after, None, &redactor).await.map_err(|e| e.message)?;
         if r.exit_code != Some(0) {
             return Err(format!("安装命令退出码 {:?}：{}", r.exit_code, tail(&format!("{}\n{}", r.stdout, r.stderr), 3)));
         }

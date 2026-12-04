@@ -4,6 +4,33 @@
 
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.3.11-rc.35] - 2026-12-05
+
+### 修复
+
+- **经 `passmanager ssh` 执行 sudo 恢复正常。** rc.34 先把口令交给 `sudo -k -S -v`，再用 `sudo -n` 执行命令；但 `-k` 让 sudo
+  不缓存这次认证，第二步总是报 "sudo: a password is required"。包装现在只调用一次 sudo：`sudo -k -S -p ''` 从 stdin 读口令后
+  直接执行命令，命令自己的 stdin 是 `/dev/null`，仍然读不到口令（NOPASSWD 或 root 时也一样）。不再依赖认证缓存，
+  `timestamp_timeout=0` 和 sudo-rs 0.2.5 及以上都能用（更早的 sudo-rs 不认 `-p`），执行后不留可复用的 sudo 认证。新增的 CI 任务在一次性的 Debian 13 和 Ubuntu 24.04
+  容器里用真 sudo 和 sudo-rs 检查它，rc.34 的包装作对照组，必须失败。
+
+### 新增
+
+- **条目编辑页的 sudo 口令开关。** 有口令（或有 `password` 字段）的条目都有一张"sudo 口令"卡片，三种状态随时切换：关闭；
+  打开（用这个条目登录时，以 `sudo ` 开头的命令代入它的口令）；只作 sudo（这个条目不用于登录，不管用哪个凭据登录它绑定的
+  主机，sudo 都代入它的口令）。只作 sudo 的条目优先于登录条目自己的口令，和登录条目绑定同一台主机时 lookup 不再报
+  AMBIGUOUS，指名用它登录会被拒绝并说明原因。条目列表标出状态，lookup 只在真的会代入时才提 sudo，root 也可以用
+  `passmanager sudo on|only|off <条目>`。
+
+### 变更
+
+- **自动代入 sudo 口令默认关闭。** 已有的口令条目在打开开关之前不再把口令交给 `sudo`（rc.34 里这个功能本来就不能用）。
+
+### 兼容性
+
+- 只有在某个条目打开了 sudo 开关时，库的载荷才写成 v9；否则照旧写更早的版本。rc.34 及更早的版本打不开 v9 的库，
+  回退前请先备份。
+
 ## [0.3.11-rc.34] - 2026-12-04
 
 ### 新增

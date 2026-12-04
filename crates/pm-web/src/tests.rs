@@ -91,6 +91,7 @@ impl Backend for Mock {
                         ops: entry.ops.clone().unwrap_or_default(),
                         alias: entry.alias.clone().unwrap_or_default(),
                         secret_lines: 0,
+                        sudo: String::new(),
                     };
                     self.entries.lock().unwrap().push((v, entry.secret.unwrap_or_default(), fields));
                     Resp::ok("added")
@@ -287,6 +288,26 @@ impl Backend for Mock {
                     l.retain(|p| p.entry != policy.entry);
                     l.push(policy.clone());
                     Resp::ok(policy)
+                }
+                Req::SudoSwitch { entry, mode } => {
+                    // 与服务端一样：on / only 要有口令（私钥不行），条目限定了用途又没有 ssh 时加上；off 清掉
+                    if !["on", "only", "off"].contains(&mode.as_str()) {
+                        return Resp::err("BAD_REQUEST", "mode 只能是 off、on 或 only");
+                    }
+                    let mut es = self.entries.lock().unwrap();
+                    let Some((e, _, _)) = es.iter_mut().find(|(e, _, _)| e.name == entry) else {
+                        return Resp::err("UNKNOWN_CREDENTIAL", "条目不存在");
+                    };
+                    if mode != "off" {
+                        if e.private_key {
+                            return Resp::err("BAD_REQUEST", "这个条目没有口令");
+                        }
+                        if !e.ops.iter().any(|o| o == "ssh") {
+                            e.ops.push("ssh".into());
+                        }
+                    }
+                    e.sudo = if mode == "off" { String::new() } else { mode.clone() };
+                    Resp::ok(pm_proto::SudoSwitchView { entry, mode })
                 }
                 Req::RelaySwitch { entry, on } => {
                     // 与服务端一样：打开时加上 http 用途、没有策略就建一份不限制路径的；关闭时策略保留
@@ -849,14 +870,14 @@ fn every_template_escapes_injected_values() {
     let env = templates();
     const P: &str = "\"><script>a()</script><svg/onload=b()>' onfocus=c() x=\"javascript:d()\" {{7*7}}";
     let p = serde_json::Value::String(P.into());
-    let entry = serde_json::json!({"name": P, "domains": [P, P], "note": P, "self_signed": true, "auto_accept_host_key": true, "private_key": false, "created": 0, "updated": 0, "kind": "fields", "fields": [P, P], "public_key": P, "ops": [P, P]});
+    let entry = serde_json::json!({"name": P, "domains": [P, P], "note": P, "self_signed": true, "auto_accept_host_key": true, "private_key": false, "created": 0, "updated": 0, "kind": "fields", "fields": [P, P], "public_key": P, "ops": [P, P], "sudo": "only"});
     let key_entry = serde_json::json!({"name": P, "domains": [], "note": P, "self_signed": false, "auto_accept_host_key": false, "private_key": true, "created": 0, "updated": 0, "kind": "ssh-key", "fields": [], "public_key": P});
     let status = serde_json::json!({"domain": P, "web_port": 443, "agent_port": 8443, "lan": [P], "locked": false, "initialized": true,
         "vault_mode": P, "level": 2, "seal_method": P, "tpm_device": false, "tpm_rng": P, "cert_not_after": 0, "cert_error": P,
         "tokens": 1, "pending_enrollments": 1, "server_key_fingerprint": P, "vault_recovered_from_backup": true,
         "allow": [P, P], "ready": false, "issues": [P, P]});
     let finding = serde_json::json!({"id": P, "title": P, "ok": false, "auto_fix": false, "detail": P, "steps": P, "advisory": false});
-    let base = serde_json::json!({
+    let mut base = serde_json::json!({
         "csrf": P, "nav": P, "conn": {"group": P, "suite": P, "peer": P}, "flash": P, "flash_kind": P, "heading": P, "message": P, "token": P,
         "st": status.clone(), "entries": [entry.clone(), key_entry], "form": {"name": P, "domains": P, "note": P, "self_signed": true, "auto_accept_host_key": true, "kind": P, "fields": [P, P], "new_rows": [2, 3], "host_keys": P, "ops": [P]}, "public_key": P,
         "original": P, "enroll": {"label": P, "url": P, "text": P, "minutes": 10},
@@ -871,6 +892,10 @@ fn every_template_escapes_injected_values() {
         "sec": {"level": 2, "method": P, "description": P, "l1_reason": P, "mode": P, "runtime_issues": [P], "warnings": [P],
             "report": {"generated": 0, "platform": P, "client_user": P, "findings": [finding], "skipped": P}},
     });
+    // sudo 口令卡片的上下文单独加（整个 json! 太大会超过宏的递归上限）
+    base["sudo_shown"] = true.into();
+    base["sudo_mode"] = p.clone();
+    base["sudo_ssh"] = false.into();
     let mut locked = base.clone();
     locked["st"]["locked"] = true.into();
     locked["st"]["initialized"] = false.into();
@@ -2400,6 +2425,49 @@ async fn relay_policy_card_on_the_edit_page() {
     assert!(!l[0].off && !l[0].open && l[0].allow.len() == 1);
 }
 
+/// sudo 口令卡片：有口令的条目都显示，私钥条目不显示；默认关闭，三种状态随时切换；没有 CSRF 被拒；
+/// 只用于 HTTP 的条目打开时加上 SSH 用途；列表上标出打开的条目。
+#[tokio::test]
+async fn sudo_card_on_the_edit_page() {
+    let (st, mock) = state();
+    let (cookie, csrf) = login(&st).await;
+    let pw = format!("csrf={csrf}&name=hci-sudo&domains=203.0.113.9&secret=k&op_http=1");
+    assert_eq!(send(&st, Method::POST, "/entries", Some(&cookie), Some(&pw), &[]).await.status, StatusCode::SEE_OTHER);
+    let page = send(&st, Method::GET, "/entries/hci-sudo/edit", Some(&cookie), None, &[]).await;
+    assert!(page.body.contains("sudo 口令") && page.body.contains("已关闭") && page.body.contains("只作 sudo"));
+    assert!(page.body.contains("打开时会给条目加上 SSH 用途"));
+    // 没有 CSRF：拒绝，什么都不改
+    let r = send(&st, Method::POST, "/entries/hci-sudo/sudo", Some(&cookie), Some("mode=only"), &[]).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    let mode = || mock.entries.lock().unwrap().iter().find(|(e, _, _)| e.name == "hci-sudo").map(|(e, _, _)| e.sudo.clone());
+    assert_eq!(mode().as_deref(), Some(""));
+    // 只作 sudo：回到编辑页并提示，加上 ssh 用途，列表标出
+    let r = send(&st, Method::POST, "/entries/hci-sudo/sudo", Some(&cookie), Some(&format!("csrf={csrf}&mode=only")), &[]).await;
+    assert_eq!(r.headers.get(header::LOCATION).unwrap(), "/entries/hci-sudo/edit?done=sudo-only");
+    assert_eq!(mode().as_deref(), Some("only"));
+    assert!(mock.entries.lock().unwrap().iter().any(|(e, _, _)| e.name == "hci-sudo" && e.ops.iter().any(|o| o == "ssh")));
+    let page = send(&st, Method::GET, "/entries/hci-sudo/edit?done=sudo-only", Some(&cookie), None, &[]).await;
+    assert!(page.body.contains("已设为只作 sudo 口令") && page.body.contains("不用于登录"));
+    assert!(page.body.contains("value=\"on\"") && page.body.contains("value=\"off\"") && !page.body.contains("value=\"only\""));
+    assert!(send(&st, Method::GET, "/entries", Some(&cookie), None, &[]).await.body.contains("只作 sudo 口令"));
+    // 打开、关闭
+    let r = send(&st, Method::POST, "/entries/hci-sudo/sudo", Some(&cookie), Some(&format!("csrf={csrf}&mode=on")), &[]).await;
+    assert_eq!(r.headers.get(header::LOCATION).unwrap(), "/entries/hci-sudo/edit?done=sudo-on");
+    assert!(send(&st, Method::GET, "/entries/hci-sudo/edit?done=sudo-on", Some(&cookie), None, &[]).await.body.contains("已打开"));
+    let r = send(&st, Method::POST, "/entries/hci-sudo/sudo", Some(&cookie), Some(&format!("csrf={csrf}&mode=off")), &[]).await;
+    assert_eq!(r.headers.get(header::LOCATION).unwrap(), "/entries/hci-sudo/edit?done=sudo-off");
+    assert_eq!(mode().as_deref(), Some(""));
+    assert!(!send(&st, Method::GET, "/entries", Some(&cookie), None, &[]).await.body.contains("sudo 口令"));
+    // 不认识的用法：服务端拒绝，页面说明
+    let r = send(&st, Method::POST, "/entries/hci-sudo/sudo", Some(&cookie), Some(&format!("csrf={csrf}&mode=maybe")), &[]).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    // 私钥条目不显示 sudo 卡片
+    mock.entries.lock().unwrap().iter_mut().for_each(|(e, _, _)| e.private_key = true);
+    assert!(!send(&st, Method::GET, "/entries/hci-sudo/edit", Some(&cookie), None, &[]).await.body.contains("id=\"sudo\""));
+    assert_eq!(sudo_done_code("only"), "sudo-only");
+    assert_eq!(sudo_done_code("whatever"), "sudo-off");
+}
+
 /// 条目编辑页（详细设置）的排版：表单与详情页里的按钮一个尺寸（小号只留给表格行）；
 /// 宽屏两栏；"保存/取消"粘在窗口底部，但只在主表单里（中继策略卡片在表单外，单独保存）；说明框按内容长高。
 #[test]
@@ -2417,6 +2485,8 @@ fn entry_form_layout_and_one_button_size() {
     let form_end = f[..f.find("{% if original and relay_shown %}").unwrap()].rfind("</form>").unwrap();
     let relay = f.find("<section class=\"card\" id=\"relay\">").unwrap();
     assert!(actions < form_end && form_end < relay, "操作条在主表单里，中继卡片在表单外");
+    let sudo = f.find("<section class=\"card\" id=\"sudo\">").unwrap();
+    assert!(form_end < sudo, "sudo 口令卡片也在表单外");
     // 说明框：不支持 field-sizing 的浏览器至少显示 3 行
     assert!(f.contains("rows=\"3\" class=\"short\""));
     // 样式：粘住的操作条（只限条目表单）、焦点不停在它下面、宽屏两栏、说明框自动长高
@@ -2428,6 +2498,8 @@ fn entry_form_layout_and_one_button_size() {
         "textarea.short{field-sizing:content;",
         // 中继策略的四个上限在宽屏右栏里仍是 2×2
         "#relay details fieldset{grid-template-columns:repeat(2,minmax(0,1fr))}",
+        // 中继与 sudo 口令卡片在表单外，宽屏时同样是左栏标题、右栏内容
+        ".form:has(#f-kind)~:is(#relay,#sudo)>.card-head{grid-column:1",
     ] {
         assert!(css.contains(must), "{must}");
     }

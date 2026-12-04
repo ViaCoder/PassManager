@@ -683,9 +683,35 @@ fn end_to_end() {
     assert_eq!(r.exit_code, Some(7));
     assert!(r.stdout.contains("ran: uptime"));
     assert!(r.stdout.contains("leak: [REDACTED:srv]") && !r.stdout.contains(SSH_PW), "{}", r.stdout);
-    // 以 sudo 开头的命令：口令只交给 sudo -v，命令以 sudo -n 执行、stdin 是 /dev/null（ssh::SUDO_WRAP）。
+    // 以 sudo 开头的命令：sudo 口令开关默认关闭，命令原样执行。
+    let r: SshResult = serde_json::from_value(ssh(&mut agent, me("deploy"), "sudo systemctl restart x").unwrap()).unwrap();
+    assert!(r.stdout.contains("ran: sudo systemctl restart x"), "{}", r.stdout);
+    // Agent 不能改开关；网页 / 本机管理打开后，口令只交给 sudo（sudo -k -S），命令的 stdin 是 /dev/null（ssh::SUDO_WRAP）。
+    assert_eq!(code(agent.call(&Request::SudoSwitch { entry: "srv".into(), mode: "on".into() })), "FORBIDDEN");
+    assert_eq!(code(admin.call(&Request::SudoSwitch { entry: "srv".into(), mode: "maybe".into() })), "BAD_REQUEST");
+    let sw: SudoSwitchView = admin.call_as(&Request::SudoSwitch { entry: "srv".into(), mode: "on".into() }).unwrap();
+    assert_eq!((sw.entry.as_str(), sw.mode.as_str()), ("srv", "on"));
     let r: SshResult = serde_json::from_value(ssh(&mut agent, me("deploy"), "sudo systemctl restart x").unwrap()).unwrap();
     assert!(r.stdout.contains("ran: sh -c 'IFS= read -r p;") && r.stdout.contains("pm-sudo 'systemctl restart x'"), "{}", r.stdout);
+    assert!(r.stdout.contains("sudo -k -S -p") && !r.stdout.contains("sudo -n"), "{}", r.stdout);
+    // 同一主机再加一个口令条目：两条同样具体，不指定时 AMBIGUOUS；标成"只作 sudo 口令"后不参与登录，
+    // 登录仍用 srv，sudo 改用它的口令；指名用它登录被拒绝。
+    add(&mut admin, "srv-sudo", "sudo-only-pw-31", &["localhost"], false).unwrap();
+    assert_eq!(code(ssh(&mut agent, me("deploy"), "uptime")), "AMBIGUOUS");
+    let sw: SudoSwitchView = admin.call_as(&Request::SudoSwitch { entry: "srv-sudo".into(), mode: "only".into() }).unwrap();
+    assert_eq!(sw.mode, "only");
+    assert_eq!(code(ssh(&mut agent, me("deploy"), "uptime")), "OK");
+    let r: SshResult = serde_json::from_value(ssh(&mut agent, me("deploy"), "sudo id").unwrap()).unwrap();
+    assert!(r.stdout.contains("pm-sudo 'id'") && !r.stdout.contains("sudo-only-pw-31"), "{}", r.stdout);
+    assert_eq!(code(ssh(&mut agent, format!("srv-sudo/{}", me("deploy")), "uptime")), "BAD_REQUEST");
+    let list: Vec<EntryView> = admin.call_as(&Request::Entries).unwrap();
+    let mode = |n: &str| list.iter().find(|e| e.name == n).map(|e| e.sudo.clone()).unwrap_or_default();
+    assert_eq!((mode("srv"), mode("srv-sudo"), mode("gh")), ("on".to_string(), "only".to_string(), "off".to_string()));
+    // 删除条目时开关一起删除；srv 关回默认
+    admin.call(&Request::DeleteEntry { name: "srv-sudo".into() }).unwrap();
+    admin.call(&Request::SudoSwitch { entry: "srv".into(), mode: "off".into() }).unwrap();
+    let r: SshResult = serde_json::from_value(ssh(&mut agent, me("deploy"), "sudo id").unwrap()).unwrap();
+    assert!(r.stdout.contains("ran: sudo id"), "{}", r.stdout);
     // 命令里不代入凭据（远端可以把它倒过来打印）；不是凭据的 {{…}} 原样交给远端。
     assert_eq!(code(ssh(&mut agent, me("deploy"), "echo {{srv}} | rev")), "PLACEMENT");
     assert_eq!(code(ssh(&mut agent, me("deploy"), "echo {{secret}} | rev")), "PLACEMENT");

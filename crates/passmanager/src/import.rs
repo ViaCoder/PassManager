@@ -302,6 +302,7 @@ mod tests {
             ops: ops.iter().map(|o| o.to_string()).collect(),
             alias: String::new(),
             secret_lines: 1,
+            sudo: String::new(),
         }
     }
 

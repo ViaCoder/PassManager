@@ -112,6 +112,15 @@ jobs:
           echo "$PM_CI_PASSWORD" | sudo -S -p '' python3 -I tests/system_probe.py --password "$PM_CI_PASSWORD" \
             --expect-ready yes --agent-flow --bin /usr/local/bin/PassManager --run-as runner
 
+  # 用真 sudo 检查 SSH 执行器的 sudo 包装（scripts/sudo_wrap_check.sh）：一次性容器里没有终端、口令从 stdin 交，
+  # 覆盖口令正确 / 错误、NOPASSWD、timestamp_timeout=0、不留认证缓存，以及 sudo-rs；rc.34 的包装作对照组必须失败。
+  sudo-wrap:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: sh scripts/sudo_wrap_check.sh debian:13 ubuntu:24.04
+
   supply-chain:
     runs-on: ubuntu-24.04
     steps:

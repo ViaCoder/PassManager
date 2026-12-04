@@ -53,7 +53,7 @@ PassManager trust db1.example.com   # 主机重装或证书更换后信任新指
 |---|---|---|
 | `lookup` | `PassManager lookup https://api.github.com/user` | 先调用它：只显示这一个目标可用的凭据与照抄即可的写法（`how`）；不涉及其他条目，也不显示备注 |
 | `http` | `PassManager http https://api.github.com/user -H 'Authorization: Bearer {{secret}}'` | 在凭据的位置写 `{{secret}}`（凭据类请求头，或 key / token 参数与字段的完整值），按 URL 主机自动选择密钥；只支持 HTTPS |
-| `ssh` | `PassManager ssh deploy@db1.example.com 'sudo systemctl restart nginx'` | 用保存的密码或私钥登录；命令以 `sudo` 开头时自动提供 sudo 密码 |
+| `ssh` | `PassManager ssh deploy@db1.example.com 'sudo systemctl restart nginx'` | 用保存的密码或私钥登录；条目的 sudo 开关打开后（网页上，或 `passmanager sudo on\|only\|off <条目>`；默认关闭），命令以 `sudo` 开头时自动提供 sudo 密码 |
 | `scp` | `PassManager scp ./app.conf deploy@db1.example.com:/etc/app.conf` | 远程一侧写成 `user@host:/path`；下载的内容会脱敏 |
 
 - CLI 兼容常用写法：`http` 支持 curl 的 `-X`、`-H`、`-d`/`--data-raw`、`-d @文件`、`--json`；`ssh` 支持 `-p`、`-l`、`ssh://user@host:port`；`scp` 支持 `-P`。
@@ -95,7 +95,9 @@ Agent 只从 MCP 了解 PassManager 的用法（服务器说明、工具描述�
 
 - **多字段条目**：`passmanager import --name mail --ops http --fields username,password`（每行一个值）。用 `{{mail.username}}`、
   `{{mail.password}}`，或在只有一个条目匹配该主机时用 `{{password}}`；`{{secret}}` 仍然表示单值条目的值。
-  `sudo` 使用 `password` 字段。Agent 只能看到字段**名称**。
+  `sudo` 使用 `password` 字段（sudo 开关打开时）。Agent 只能看到字段**名称**。
+- **sudo 口令**：有口令的条目在编辑页上都有"sudo 口令"开关：关闭（默认）；打开（用它登录时，`sudo` 代入它自己的口令）；
+  只作 sudo（不用于登录；不管用哪个凭据登录它绑定的主机，`sudo` 都代入它的口令）。口令只交给 sudo，命令本身读的是 `/dev/null`。
 - **SSH 私钥**：`--kind ssh-key` 保存未加密的 OpenSSH/PEM 私钥（ECDSA P-384、Ed25519、RSA），只显示公钥指纹。私钥条目用公钥登录，
   兼容加固的 sshd 配置（`mlkem768x25519-sha256` / `ecdh-sha2-nistp384`、`aes256-gcm@openssh.com`、
   `hmac-sha2-512-etm@openssh.com`、`AuthenticationMethods publickey`）。RSA 私钥用 `rsa-sha2-512` 签名（服务器只宣告

@@ -345,9 +345,13 @@ fn ssh_key_auth_end_to_end() {
     let content = std::fs::read_to_string(&dl).unwrap();
     assert!(content.contains("key=[REDACTED:adminkey]") && !content.contains(&key_line), "{content}");
 
-    // ---- 口令条目：仍然可用，sudo 注入口令 ----
+    // ---- 口令条目：仍然可用；sudo 口令开关默认关闭，root 打开后 sudo 注入口令 ----
     let o = env.run_stdin(&["import", "--ops", "http,ssh,git", "--name", "pwentry", "--domain", &dc], b"PwEntry-123!\n");
     assert!(o.status.success(), "{}", stderr(&o));
+    let (ok, v, out) = ssh(&env, &format!("deploy@localhost:{}", c.port), "sudo id");
+    assert!(ok && v["stdout"].as_str().unwrap().contains("ran: sudo id"), "默认关闭：{out}");
+    let o = env.run(&["sudo", "on", "pwentry"]);
+    assert!(o.status.success() && stdout(&o).contains("pwentry：已打开"), "{}{}", stdout(&o), stderr(&o));
     let (ok, v, out) = ssh(&env, &format!("deploy@localhost:{}", c.port), "sudo id");
     assert!(ok && v["stdout"].as_str().unwrap().contains("pm-sudo 'id'"), "{out}");
     assert!(v["stdout"].as_str().unwrap().contains("leak: [REDACTED:pwentry]"), "{out}");
@@ -365,8 +369,13 @@ fn ssh_key_auth_end_to_end() {
         assert!(!ok && out.contains("PLACEMENT"), "{cmd}: {out}");
         assert!(!out.contains("field-user-77") && !out.contains("PwEntry-123!"), "{out}");
     }
+    let o = env.run(&["sudo", "on", "fentry"]);
+    assert!(o.status.success(), "{}", stderr(&o));
     let (ok, v, out) = ssh(&env, &format!("fentry/deploy@localhost:{}", c.port), "sudo id");
     assert!(ok && v["stdout"].as_str().unwrap().contains("pm-sudo 'id'"), "sudo 用 password 字段：{out}");
+    // 私钥条目不能打开 sudo 开关
+    let o = env.run(&["sudo", "on", "adminkey"]);
+    assert!(!o.status.success(), "{}", stdout(&o));
     let (ok, _, out) = ssh(&env, &format!("fentry/deploy@localhost:{}", c.port), "echo {{fentry.pin}}");
     assert!(!ok && out.contains("PLACEMENT") && !out.contains("username"), "{out}");
     outputs += &out;
@@ -400,7 +409,7 @@ fn ssh_key_auth_end_to_end() {
 
 /// 同一主机同时匹配私钥条目与"初始口令"条目（通配符 / 网段绑定、只允许 ssh）：
 /// 先用私钥；私钥被拒且服务器提供口令方式时回退到口令；服务器只允许公钥时不发送口令；
-/// 只允许 ssh 的口令不能代入 HTTP 请求；sudo 使用口令条目的口令。
+/// 只允许 ssh 的口令不能代入 HTTP 请求；sudo 口令开关打开后 sudo 使用口令条目的口令，只作 sudo 时只用于 sudo、不用于登录。
 /// RSA 私钥登录（rsa 0.10：常数时间运算、默认加盲）：导入 ssh-keygen 生成的 RSA-3072 私钥，
 /// 经 PassManager 登录测试服务器执行命令；签名算法必须是 rsa-sha2-512/256，不能是 SHA-1 的 ssh-rsa。
 #[test]
@@ -512,6 +521,9 @@ fn key_first_then_password_fallback() {
     assert_eq!(*att_a.lock().unwrap(), vec!["publickey".to_string()], "私钥成功时不发送口令");
     outputs += &out;
 
+    // sudo 口令开关打开后，sudo 使用口令条目的口令
+    let o = env.run(&["sudo", "on", "init-pw"]);
+    assert!(o.status.success(), "{}", stderr(&o));
     let (ok, v, out) = ssh(&env, &format!("deploy@127.0.0.1:{}", b.port), "sudo id");
     assert!(ok, "{out}");
     let so = v["stdout"].as_str().unwrap();
@@ -519,6 +531,16 @@ fn key_first_then_password_fallback() {
     assert!(so.contains("leak: [REDACTED:init-pw]"), "{so}");
     assert_eq!(*att_b.lock().unwrap(), vec!["publickey".to_string(), "password".to_string()], "先私钥、后口令");
     outputs += &out;
+    // 只作 sudo 口令：私钥登录（不再试口令），sudo 仍代入 init-pw；之后改回 on，下面照常用它登录
+    let o = env.run(&["sudo", "only", "init-pw"]);
+    assert!(o.status.success() && stdout(&o).contains("只作 sudo 口令"), "{}", stderr(&o));
+    let before = att_a.lock().unwrap().len();
+    let (ok, v, out) = ssh(&env, &format!("deploy@127.0.0.1:{}", a.port), "sudo id");
+    assert!(ok && v["stdout"].as_str().unwrap().contains("pm-sudo 'id'"), "{out}");
+    assert_eq!(att_a.lock().unwrap()[before..], ["publickey".to_string()], "只作 sudo 的口令不用于登录");
+    outputs += &out;
+    let o = env.run(&["sudo", "on", "init-pw"]);
+    assert!(o.status.success(), "{}", stderr(&o));
 
     let (ok, _, out) = ssh(&env, &format!("deploy@127.0.0.1:{}", c.port), "uptime");
     assert!(!ok && out.contains("AUTH_REJECTED"), "{out}");

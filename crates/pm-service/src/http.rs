@@ -11,7 +11,7 @@ use std::time::Duration;
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
 use pm_proto::HttpResult;
-use pm_vault::{AUTO_PLACEHOLDER, Entry, Payload, domain};
+use pm_vault::{AUTO_PLACEHOLDER, Entry, Payload, SudoMode, domain};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
@@ -138,19 +138,76 @@ pub fn select(payload: &Payload, name: Option<&str>, host: &str, port: u16, op: 
 /// 有私钥条目时，口令条目的歧义不算错误（只是不再回退到口令）。
 pub fn ssh_credentials(payload: &Payload, name: Option<&str>, host: &str, port: u16) -> Result<(Option<Entry>, Option<Entry>), ApiErr> {
     let op = pm_vault::OP_SSH;
+    // 标成"只作 sudo 口令"的条目不用于登录
+    let login = |e: &Entry| payload.sudo_mode(&e.name) != SudoMode::Only;
     if let Some(n) = name.filter(|n| *n != AUTO_PLACEHOLDER) {
+        if payload.entry(n).is_some_and(|e| !login(e)) {
+            return Err(sudo_only_err(n));
+        }
         let e = select(payload, Some(n), host, port, op)?;
         return Ok(if e.is_private_key() { (Some(e), None) } else { (None, Some(e)) });
     }
-    let key = best_entry(payload, host, port, op, |e| e.is_private_key())?;
-    let pw = best_entry(payload, host, port, op, |e| !e.is_private_key() && e.password().is_some_and(|p| !p.is_empty()));
+    let key = best_entry(payload, host, port, op, |e| e.is_private_key() && login(e))?;
+    let pw = best_entry(payload, host, port, op, |e| !e.is_private_key() && login(e) && e.password().is_some_and(|p| !p.is_empty()));
     let pw = if key.is_some() { pw.ok().flatten() } else { pw? };
     if key.is_none() && pw.is_none() {
         // 例如只有没有 password 字段的多字段条目：沿用原来的选择（之后认证会被拒绝）。
-        let e = select_by_host(payload, host, port, op)?;
+        let e = best_entry(payload, host, port, op, login)?.ok_or_else(|| none_err(payload, host, port, op))?;
         return Ok((None, Some(e.clone())));
     }
     Ok((key.cloned(), pw.cloned()))
+}
+
+/// 指名用"只作 sudo 口令"的条目登录时的错误。
+fn sudo_only_err(name: &str) -> ApiErr {
+    err(
+        "BAD_REQUEST",
+        format!(
+            "\"{name}\" is only a sudo password and is not used to log in; leave out the name (or name the login credential) \
+             - a command starting with \"sudo \" gets it automatically"
+        ),
+    )
+}
+
+/// 以 `sudo ` 开头的命令用哪个口令。`Debug` 不显示口令。
+#[derive(PartialEq, Eq)]
+pub enum SudoSource {
+    /// 不代入：命令原样执行。
+    None,
+    /// 代入登录用的口令条目的口令（与登录同一行）。
+    Login,
+    /// 代入"只作 sudo 口令"条目的口令。
+    Only(Zeroizing<String>),
+}
+
+impl std::fmt::Debug for SudoSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            SudoSource::None => "None",
+            SudoSource::Login => "Login",
+            SudoSource::Only(_) => "Only(…)",
+        })
+    }
+}
+
+/// 选出 sudo 的口令：先找这台主机上"只作 sudo 口令"的条目（同样具体的有多个时报 AMBIGUOUS），
+/// 没有时，登录用的口令条目打开了 sudo 开关才代入它自己的口令；其余情况都不代入（默认关闭）。
+pub fn sudo_source(payload: &Payload, name: Option<&str>, host: &str, port: u16) -> Result<SudoSource, ApiErr> {
+    let has_pw = |e: &Entry| !e.is_private_key() && e.password().is_some_and(|p| !p.is_empty());
+    let only = best_entry(payload, host, port, pm_vault::OP_SSH, |e| has_pw(e) && payload.sudo_mode(&e.name) == SudoMode::Only)?;
+    if let Some(e) = only {
+        return Ok(SudoSource::Only(e.password().map(pm_vault::pick_value).unwrap_or_default()));
+    }
+    let (_, pw) = ssh_credentials(payload, name, host, port)?;
+    Ok(match pw {
+        Some(e) if has_pw(&e) && payload.sudo_mode(&e.name) == SudoMode::On => SudoSource::Login,
+        _ => SudoSource::None,
+    })
+}
+
+/// 以 `sudo ` 开头的命令会不会自动得到口令（lookup 据此说明）。
+pub fn sudo_available(payload: &Payload, name: Option<&str>, host: &str, port: u16) -> bool {
+    matches!(sudo_source(payload, name, host, port), Ok(SudoSource::Login | SudoSource::Only(_)))
 }
 
 fn has_fields_error(e: &Entry) -> ApiErr {
@@ -225,7 +282,7 @@ pub fn resolve(payload: &Payload, token: &str, host: &str, port: u16, op: &str) 
 
 /// SSH 命令里不代入凭据：远端命令可以把值改个样子再打印出来（倒序、拆开、换编码），脱敏认不出来。
 /// 能解析成凭据的占位符一律拒绝；解析不出的 `{{…}}`（例如 docker 的 `{{.Names}}`）原样留给远端。
-/// sudo 的口令不需要占位符：命令以 `sudo ` 开头时由服务器直接交给 sudo（见 `ssh::exec`）。
+/// sudo 的口令不需要占位符：命令以 `sudo ` 开头、条目打开了 sudo 开关时由服务器直接交给 sudo（见 `sudo_source`、`ssh::exec`）。
 pub fn refuse_secrets_in_command(payload: &Payload, text: &str, host: &str, port: u16) -> Result<(), ApiErr> {
     for n in template::find_names(text) {
         // 指向凭据的名称都拒绝：{{secret}}、条目名、条目名.字段（字段不存在也算），以及按这台主机能解析成凭据的字段名

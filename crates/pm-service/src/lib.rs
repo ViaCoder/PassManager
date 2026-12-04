@@ -958,6 +958,18 @@ impl Shared {
                 log(&format!("relay switch: entry={} on={} open={}", view.entry, !view.off, view.open));
                 ok(view)
             }
+            Request::SudoSwitch { entry, mode } => {
+                let mode = pm_vault::SudoMode::parse(&mode).ok_or_else(|| err("BAD_REQUEST", "mode 只能是 off、on 或 only"))?;
+                let mut view = None;
+                self.mutate(|v| {
+                    view = Some(sudo_switch_apply(&mut v.payload, &entry, mode)?);
+                    Ok(())
+                })
+                .await?;
+                let view = view.unwrap_or_default();
+                log(&format!("sudo switch: entry={} mode={}", view.entry, view.mode));
+                ok(view)
+            }
             Request::ManagedCerts => ok(managed::views(self).await),
             Request::PutManagedCert { cert } => {
                 let mut c = pm_vault::ManagedCert { domain: cert.domain, target: cert.target, dir: cert.dir, after: cert.after };
@@ -1029,13 +1041,28 @@ impl Shared {
                     http::refuse_secrets_in_command(&v.payload, &command, &dest.host, dest.port)?;
                     Zeroizing::new(command)
                 };
-                let (session, t, redactor) = self.ssh_session(&target).await?;
-                // 命令以 `sudo ` 开头且有口令条目时，由服务通过 stdin 提供 sudo 密码；只有私钥时原样执行。
-                let (cmd, sudo) = match command.trim_start().strip_prefix("sudo ") {
-                    Some(rest) if !t.secret.is_empty() => (Zeroizing::new(rest.trim_start().to_string()), true),
-                    _ => (command.clone(), false),
+                // 命令以 `sudo ` 开头时先选出 sudo 的口令（默认关闭：条目打开了 sudo 开关，或主机有"只作 sudo 口令"的条目）。
+                let rest = command.trim_start().strip_prefix("sudo ").map(|r| Zeroizing::new(r.trim_start().to_string()));
+                let source = match rest {
+                    Some(_) => {
+                        let inner = self.inner.lock().await;
+                        let v = inner.vault.as_ref().ok_or_else(|| self.locked_err())?;
+                        http::sudo_source(&v.payload, dest.name.as_deref(), &dest.host, dest.port)?
+                    }
+                    None => http::SudoSource::None,
                 };
-                let r = ssh::exec(&session.handle, &t, &cmd, sudo, &redactor).await;
+                let (session, t, redactor) = self.ssh_session(&target).await?;
+                // 有口令时由服务通过 stdin 交给 sudo，命令去掉开头的 `sudo `；没有时命令原样执行。
+                let pw = match source {
+                    http::SudoSource::Login if !t.secret.is_empty() => Some(t.secret.clone()),
+                    http::SudoSource::Only(p) => Some(p),
+                    _ => None,
+                };
+                let (cmd, sudo) = match (rest, pw.as_ref()) {
+                    (Some(r), Some(p)) => (r, Some(p.as_str())),
+                    _ => (command.clone(), None),
+                };
+                let r = ssh::exec(&session.handle, &cmd, sudo, &redactor).await;
                 ssh::close(session).await;
                 ok(r?)
             }
@@ -1103,8 +1130,11 @@ impl Shared {
             Request::Entries => {
                 let inner = self.inner.lock().await;
                 let v = inner.vault.as_ref().ok_or_else(|| self.locked_err())?;
-                let view =
-                    |e: &Entry| EntryView { alias: v.payload.alias_of(e).map(|a| a.name.clone()).unwrap_or_default(), ..entry_view(e) };
+                let view = |e: &Entry| EntryView {
+                    alias: v.payload.alias_of(e).map(|a| a.name.clone()).unwrap_or_default(),
+                    sudo: v.payload.sudo_mode(&e.name).as_str().to_string(),
+                    ..entry_view(e)
+                };
                 let mut list: Vec<EntryView> = v.payload.entries.iter().map(view).collect();
                 list.sort_by(|a, b| a.name.cmp(&b.name));
                 ok(list)
@@ -1209,6 +1239,12 @@ impl Shared {
                             }
                         }
                     }
+                    // sudo 口令开关跟着条目改名；条目不再有口令（例如换成了私钥或去掉了 password 字段）时关闭。
+                    if has_sudo_password(&e) {
+                        v.payload.rename_sudo_switch(&old.name, &e.name);
+                    } else {
+                        v.payload.set_sudo_mode(&old.name, pm_vault::SudoMode::Off);
+                    }
                     v.payload.entries[idx] = e;
                     if !keep {
                         v.payload.aliases.retain(|x| Some(x.name.as_str()) != cur.as_deref());
@@ -1226,6 +1262,7 @@ impl Shared {
                     v.payload.entries.retain(|e| e.name != name);
                     v.payload.relay.retain(|p| p.entry != name);
                     v.payload.set_relay_switch(&name, false, false);
+                    v.payload.set_sudo_mode(&name, pm_vault::SudoMode::Off);
                     // 别名随条目删除：网页上没有别的入口，留下它这台主机就再也解不开了。还有条目用它时保留。
                     let used = |p: &pm_vault::Payload, n: &str| p.entries.iter().any(|e| p.alias_of(e).is_some_and(|a| a.name == n));
                     if let Some(n) = alias.filter(|n| !used(&v.payload, n)) {
@@ -1877,6 +1914,7 @@ fn entry_view(e: &Entry) -> EntryView {
         ops: e.ops.clone(),
         public_key,
         alias: String::new(),
+        sudo: String::new(),
         name: e.name.clone(),
         domains: e.domains.clone(),
         note: e.note.clone(),
@@ -1893,6 +1931,29 @@ fn pin_kind_str(k: PinKind) -> &'static str {
         PinKind::Ssh => "ssh",
         PinKind::Https => "https",
     }
+}
+
+/// 条目有没有能交给 sudo 的口令：SSH 私钥没有；多字段条目要有非空的 password 字段。
+fn has_sudo_password(e: &Entry) -> bool {
+    !e.is_private_key() && e.password().is_some_and(|p| !p.is_empty())
+}
+
+/// sudo 口令开关：打开（on 或 only）时条目必须有口令，条目限定了用途又没有 ssh 时加上；关闭时删掉开关记录。
+fn sudo_switch_apply(payload: &mut pm_vault::Payload, entry: &str, mode: pm_vault::SudoMode) -> Result<SudoSwitchView, ApiErr> {
+    let idx =
+        payload.entries.iter().position(|e| e.name == entry).ok_or_else(|| err("UNKNOWN_CREDENTIAL", format!("条目 {entry} 不存在")))?;
+    if mode != pm_vault::SudoMode::Off {
+        if !has_sudo_password(&payload.entries[idx]) {
+            return Err(err("BAD_REQUEST", "这个条目没有口令（SSH 私钥不能用作 sudo 口令，多字段条目要有 password 字段）"));
+        }
+        if !payload.entries[idx].allows(pm_vault::OP_SSH) {
+            let e = &mut payload.entries[idx];
+            e.ops.push(pm_vault::OP_SSH.to_string());
+            e.updated = pm_vault::now();
+        }
+    }
+    payload.set_sudo_mode(entry, mode);
+    Ok(SudoSwitchView { entry: entry.to_string(), mode: payload.sudo_mode(entry).as_str().to_string() })
 }
 
 /// 中继开关：`on` 为真时打开（条目没有 http 用途时加上，没有策略时建一份不限制路径的），为假时关闭（策略保留）。
@@ -2683,5 +2744,100 @@ mod otp_tests {
             (back.label(), back.params, back.secret.to_vec()),
             ("Example:alice".to_string(), list[0].params, list[0].secret.to_vec())
         );
+    }
+}
+
+#[cfg(test)]
+mod sudo_switch_tests {
+    use super::*;
+    use zeroize::Zeroizing;
+
+    fn entry(name: &str, secret: &str, domain: &str) -> pm_vault::Entry {
+        pm_vault::Entry {
+            name: name.into(),
+            secret: Zeroizing::new(secret.into()),
+            domains: vec![domain.into()],
+            note: String::new(),
+            self_signed: false,
+            auto_accept_host_key: false,
+            created: 0,
+            updated: 0,
+            fields: vec![],
+            host_keys: vec![],
+            ops: vec!["ssh".into()],
+        }
+    }
+
+    /// 私钥样本在运行时拼出来（源码里不出现完整的 PEM 头）。
+    fn key(name: &str, domain: &str) -> pm_vault::Entry {
+        entry(name, &format!("-----BEGIN {k}-----\nAAAA\n-----END {k}-----", k = "OPENSSH PRIVATE KEY"), domain)
+    }
+
+    /// 有口令：单值口令有；私钥、空值、没有 password 字段的多字段条目都没有。
+    #[test]
+    fn only_entries_with_a_password_can_feed_sudo() {
+        assert!(has_sudo_password(&entry("pw", "s3cret", "203.0.113.9")));
+        assert!(!has_sudo_password(&entry("empty", "", "203.0.113.9")));
+        assert!(!has_sudo_password(&key("k", "203.0.113.9")));
+        let mut f = entry("f", "", "203.0.113.9");
+        f.fields = vec![pm_vault::Field { name: "username".into(), value: Zeroizing::new("u".into()) }];
+        assert!(!has_sudo_password(&f));
+        f.fields.push(pm_vault::Field { name: "password".into(), value: Zeroizing::new("p".into()) });
+        assert!(has_sudo_password(&f));
+    }
+
+    /// 开关：on / only 要有口令；限定了用途又没有 ssh 时加上；off 删掉记录；不认识的条目报错。
+    #[test]
+    fn switch_sets_mode_and_adds_the_ssh_op() {
+        let mut http_only = entry("hci-sudo", "s3cret", "203.0.113.9");
+        http_only.ops = vec!["http".into()];
+        let mut p = pm_vault::Payload { entries: vec![http_only, key("k", "203.0.113.9")], ..Default::default() };
+        let v = sudo_switch_apply(&mut p, "hci-sudo", pm_vault::SudoMode::Only).unwrap();
+        assert_eq!((v.entry.as_str(), v.mode.as_str()), ("hci-sudo", "only"));
+        assert!(p.entries[0].allows(pm_vault::OP_SSH) && p.entries[0].allows("http"));
+        assert_eq!(sudo_switch_apply(&mut p, "hci-sudo", pm_vault::SudoMode::On).unwrap().mode, "on");
+        assert_eq!(p.sudo_switch.len(), 1);
+        assert_eq!(sudo_switch_apply(&mut p, "hci-sudo", pm_vault::SudoMode::Off).unwrap().mode, "off");
+        assert!(p.sudo_switch.is_empty());
+        assert_eq!(sudo_switch_apply(&mut p, "k", pm_vault::SudoMode::On).unwrap_err().code, "BAD_REQUEST");
+        assert_eq!(sudo_switch_apply(&mut p, "k", pm_vault::SudoMode::Off).unwrap().mode, "off", "关闭总是可以");
+        assert_eq!(sudo_switch_apply(&mut p, "nope", pm_vault::SudoMode::On).unwrap_err().code, "UNKNOWN_CREDENTIAL");
+    }
+
+    /// sudo 口令的来源：默认不代入；登录条目打开时代入它自己的；只作 sudo 的条目优先；
+    /// 只作 sudo 的条目不参与登录选择，两个只作 sudo 的同样具体时报 AMBIGUOUS。
+    #[test]
+    fn sudo_source_prefers_the_sudo_only_entry() {
+        let mut p = pm_vault::Payload {
+            entries: vec![entry("login", "LOGINPW", "203.0.113.9"), entry("hci-sudo", "SUDOPW", "203.0.113.9")],
+            ..Default::default()
+        };
+        // 两个口令条目同样具体：登录选择 AMBIGUOUS
+        assert_eq!(http::ssh_credentials(&p, None, "203.0.113.9", 22).unwrap_err().code, "AMBIGUOUS");
+        assert_eq!(http::sudo_source(&p, Some("login"), "203.0.113.9", 22).unwrap(), http::SudoSource::None, "默认关闭");
+        p.set_sudo_mode("login", pm_vault::SudoMode::On);
+        assert_eq!(http::sudo_source(&p, Some("login"), "203.0.113.9", 22).unwrap(), http::SudoSource::Login);
+        p.set_sudo_mode("hci-sudo", pm_vault::SudoMode::Only);
+        let (k, pw) = http::ssh_credentials(&p, None, "203.0.113.9", 22).unwrap();
+        assert_eq!((k.is_none(), pw.map(|e| e.name)), (true, Some("login".to_string())), "只作 sudo 的不参与登录");
+        match http::sudo_source(&p, None, "203.0.113.9", 22).unwrap() {
+            http::SudoSource::Only(s) => assert_eq!(s.as_str(), "SUDOPW", "只作 sudo 的优先于登录条目自己的口令"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(http::ssh_credentials(&p, Some("hci-sudo"), "203.0.113.9", 22).unwrap_err().code, "BAD_REQUEST");
+        // 私钥登录 + 只作 sudo：登录用私钥，sudo 用口令
+        p.entries.retain(|e| e.name != "login");
+        p.entries.push(key("k", "203.0.113.9"));
+        let (k, pw) = http::ssh_credentials(&p, None, "203.0.113.9", 22).unwrap();
+        assert_eq!((k.map(|e| e.name), pw.is_none()), (Some("k".to_string()), true));
+        assert!(matches!(http::sudo_source(&p, None, "203.0.113.9", 22).unwrap(), http::SudoSource::Only(_)));
+        assert!(http::sudo_available(&p, None, "203.0.113.9", 22) && !http::sudo_available(&p, None, "198.51.100.1", 22));
+        // 第二个只作 sudo 的条目同样具体：只有要用 sudo 时才报 AMBIGUOUS，登录不受影响
+        p.entries.push(entry("hci-sudo2", "SUDOPW2", "203.0.113.9"));
+        p.set_sudo_mode("hci-sudo2", pm_vault::SudoMode::Only);
+        assert_eq!(http::sudo_source(&p, None, "203.0.113.9", 22).unwrap_err().code, "AMBIGUOUS");
+        assert!(http::ssh_credentials(&p, None, "203.0.113.9", 22).is_ok());
+        // Debug 不显示口令
+        assert_eq!(format!("{:?}", http::SudoSource::Only(Zeroizing::new("SUDOPW".into()))), "Only(…)");
     }
 }
