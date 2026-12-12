@@ -42,5 +42,3 @@ allow-wildcard-paths = true
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-# 只允许这一个 git 来源：Cargo.toml 里临时固定的 russh 提交（rsa 0.10 的修复），russh 发版后删除。
-allow-git = ["https://github.com/Eugeny/russh"]

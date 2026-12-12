@@ -264,7 +264,7 @@ CI 在 6 种 GitHub 原生运行器上执行：Linux（ubuntu-24.04、ubuntu-24.
 | 编号 | 威胁 | 应对 |
 |---|---|---|
 | N1 | 局域网以外的人连到服务 | 只开 443（网页）与 8443（Agent）；只用 IPv4；在任何 TLS 握手之前，程序内按配置的网段（`--lan-cidr`，必须指定、没有默认值；不指定时网络监听拒绝启动）检查来源地址；`install-server.sh` 加一张 nftables 表，只放行这些网段访问 22 与网页 / Agent 端口，丢弃其余入站与全部 IPv6；`/etc/sysctl.d/99-disable-ipv6.conf` 关闭 IPv6。域名解析到内网地址，公开的只有证书。 |
-| N2 | 现在录下流量、将来用量子计算机破解 | 外层 TLS 1.3 只接受混合组 X25519MLKEM768 / SecP256r1MLKEM768 与 TLS_AES_256_GCM_SHA384，无 0-RTT；Agent 通道再加一层内层，由 ML-KEM-1024 **和** Classic McEliece 6688128（两个家族、两个库）共同决定密钥。 |
+| N2 | 现在录下流量、将来用量子计算机破解 | 外层 TLS 1.3 只接受混合组 SecP384r1MLKEM1024 / X25519MLKEM768 与 TLS_AES_256_GCM_SHA384，无 0-RTT；Agent 通道再加一层内层，由 ML-KEM-1024 **和** Classic McEliece 6688128（两个家族、两个库）共同决定密钥。 |
 | N3 | 用误签发的证书做主动中间人 | Agent 固定注册码里服务端内层静态公钥的 SHA-384 指纹（不是 TOFU）；内层的密钥确认绑定 TLS exporter，终止 TLS 后再转发内层字节必然失败。 |
 | N4 | 局域网设备探测 Agent 端口 | 网络上只接受 `Hello::Token` 与 `Hello::Enroll`；`Password`、`Setup`、`Root` 一律静默拒绝；所有失败都是同样的随机延迟后静默断开。 |
 | N5 | 针对网页的攻击（CSRF、XSS、DNS 重绑定、点击劫持） | 服务端渲染；只有两段固定的内联脚本（登录页轮询"是否已登录"、登录后关闭新开的标签页），CSP 按 SHA-256 哈希逐页放行，其余页面没有任何脚本，CSP `default-src 'none'`；Host 校验；Fetch Metadata 与 Origin 校验；每个 POST 校验 CSRF 令牌；`__Host-` cookie（HttpOnly、Secure、SameSite=Strict）；请求体上限 64 KiB；无效登录链接按来源限速；每个模板都有 XSS 注入测试。 |

@@ -4,6 +4,29 @@ English | [简体中文](CHANGELOG.zh-CN.md)
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.3.11-rc.37] - 2026-12-12
+
+### Added
+
+- **Post-quantum SSH keys: `ssh-mldsa44-ed25519`.** SSH private-key entries may hold an ML-DSA-44 + Ed25519 composite
+  key (OpenSSH 10.6 and later), and `passmanager ssh`/`scp` log in with it. The client also accepts this host-key type
+  and now asks for it first, so a server that offers both an old and a post-quantum host key is pinned on the
+  post-quantum one.
+
+### Changed
+
+- **TLS key exchange: SecP384r1MLKEM1024 first, X25519MLKEM768 as the fallback.** The web and agent ports offer only
+  these two hybrid groups; SecP256r1MLKEM768 is gone. PassManager clients send a SecP384r1MLKEM1024 key share, so
+  client-to-server connections use ML-KEM-1024. Browsers keep using X25519MLKEM768 (a rustls server takes the client's
+  order). Older clients still connect with X25519MLKEM768.
+
+### Security
+
+- **russh 0.66.1 from crates.io.** It fixes RUSTSEC-2026-0495 and uses the final rsa 0.10.0 (Marvin fix,
+  RUSTSEC-2023-0071), so the pinned russh git commit and its allowances in `deny.toml` and the release scan are gone.
+- **Dependency fixes:** p521 0.14.1 (RUSTSEC-2026-0662), serde_json 1.0.157 (RUSTSEC-2026-0649, -0650, -0659),
+  rustls 0.23.49, serde 1.0.230 (the 1.0.229 release was yanked). `cargo audit` and `cargo deny check` are clean.
+
 ## [0.3.11-rc.36] - 2026-12-05
 
 ### Added

@@ -45,10 +45,12 @@ pm-platform = { path = "../pm-platform", features = ["test-hooks"] }
 pm-net = { path = "../pm-net", features = ["test-hooks"] }
 tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync"] }
-russh = "0.65"
+russh = "0.66"
 russh-sftp = "3"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 rcgen = "0.14"
+# 测试里生成一次性的 ssh-mldsa44-ed25519 密钥（与 pm-service 同一版本，不引入新 crate）
+rand = { version = "0.10", features = ["thread_rng"] }
 flate2 = "1"
 percent-encoding = "2"
 # 两步验证端到端测试：生成二维码图片

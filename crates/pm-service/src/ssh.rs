@@ -9,8 +9,9 @@
 //!   口令也不会落进命令的输入。开头可以带 `-u`、`-g`、`-E`、`-H`、`--preserve-env`；整条只有 `-v` / `-l` 时只检查口令。
 //!   其他选项和不带命令的写法直接拒绝。没有可用的口令时 `sudo` 命令原样执行。见 `parse_sudo`、`SUDO_WRAP`。
 //! - 算法偏好：密钥交换优先 mlkem768x25519-sha256（后量子混合），其次 ecdh-sha2-nistp384，再兼容 curve25519；
-//!   加密优先 aes256-gcm@openssh.com；主机密钥与公钥认证支持 ecdsa-sha2-nistp384。
-//!   （russh 不支持 sntrup761x25519-sha512，对只提供它与 nistp384 的旧主机会协商 ecdh-sha2-nistp384。）
+//!   加密优先 aes256-gcm@openssh.com；主机密钥优先 ssh-mldsa44-ed25519（ML-DSA-44 + Ed25519 后量子混合签名，
+//!   OpenSSH 10.6 起），其次 ecdsa-sha2-nistp384 等；公钥认证同样支持 ssh-mldsa44-ed25519 私钥。
+//!   （russh 默认不编入 sntrup761x25519-sha512，对只提供它与 nistp384 的旧主机会协商 ecdh-sha2-nistp384。）
 //! - 输出与下载内容全部脱敏。
 //! - 跳板：目标写成 `跳板>目标`（各自是 `[<引用名>/]user@host[:port]`，只支持一级）。先用跳板自己的凭据登录跳板，
 //!   再经跳板的 direct-tcpip 通道与目标做完整的 SSH 握手与认证：目标的主机密钥照常核对，跳板只转发密文。
@@ -307,6 +308,11 @@ pub fn client_config() -> client::Config {
     let mut macs = vec![russh::mac::HMAC_SHA512_ETM];
     macs.extend(preferred.mac.iter().filter(|m| **m != russh::mac::HMAC_SHA512_ETM).cloned());
     preferred.mac = Cow::Owned(macs);
+    // 主机密钥：后量子混合签名排第一（按客户端顺序协商；服务器同时有旧主机密钥时也选它）
+    let pq = russh::keys::Algorithm::MlDsa44Ed25519;
+    let mut keys = vec![pq.clone()];
+    keys.extend(preferred.key.iter().filter(|k| **k != pq).cloned());
+    preferred.key = Cow::Owned(keys);
     client::Config { inactivity_timeout: Some(Duration::from_secs(120)), preferred, ..Default::default() }
 }
 

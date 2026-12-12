@@ -1,6 +1,7 @@
 //! 外层 TLS 策略（网页与 Agent 通道共用）：
 //! - 只允许 TLS 1.3；
-//! - 密钥交换只允许"经典 ECDH + ML-KEM"混合组：X25519MLKEM768（Chrome、Safari、OpenSSL 3.5 默认）、SecP256r1MLKEM768；
+//! - 密钥交换只允许"经典 ECDH + ML-KEM"混合组：SecP384r1MLKEM1024（排第一，本项目客户端优先用它）、
+//!   X25519MLKEM768（Chrome、Safari、OpenSSL 3.5 默认；退路）。rustls 服务端按客户端列出的顺序选组；
 //! - 只允许 TLS_AES_256_GCM_SHA384；
 //! - 证书 ECDSA P-384（Let's Encrypt DNS-01）；不接受 0-RTT。
 //!
@@ -15,7 +16,7 @@ use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
 use rustls::{ClientConfig, NamedGroup, ServerConfig};
 
-pub const HYBRID_GROUPS: [NamedGroup; 2] = [NamedGroup::X25519MLKEM768, NamedGroup::secp256r1MLKEM768];
+pub const HYBRID_GROUPS: [NamedGroup; 2] = [NamedGroup::secp384r1MLKEM1024, NamedGroup::X25519MLKEM768];
 pub const SUITE: rustls::CipherSuite = rustls::CipherSuite::TLS13_AES_256_GCM_SHA384;
 /// Agent 通道的 ALPN（与网页端分开，避免把一个端口的连接转发到另一个端口还能成功握手）。
 pub const ALPN_INNER: &[u8] = b"pm-inner/1";
@@ -23,7 +24,8 @@ pub const ALPN_INNER: &[u8] = b"pm-inner/1";
 pub fn provider() -> CryptoProvider {
     CryptoProvider {
         cipher_suites: vec![cipher_suite::TLS13_AES_256_GCM_SHA384],
-        kx_groups: vec![kx_group::X25519MLKEM768, kx_group::SECP256R1MLKEM768],
+        // 客户端只为第一个组发送密钥份额：本项目客户端连本项目服务端时直接用 SecP384r1MLKEM1024。
+        kx_groups: vec![kx_group::SECP384R1MLKEM1024, kx_group::X25519MLKEM768],
         ..prov::default_provider()
     }
 }
@@ -193,7 +195,8 @@ mod tests {
         assert!(client_config(Some(&pem)).is_ok());
         assert!(client_config(Some("-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n")).is_err());
         assert!(negotiated_ok(Some(NamedGroup::X25519MLKEM768), Some(SUITE)));
-        assert!(negotiated_ok(Some(NamedGroup::secp256r1MLKEM768), Some(SUITE)));
+        assert!(negotiated_ok(Some(NamedGroup::secp384r1MLKEM1024), Some(SUITE)));
+        assert!(!negotiated_ok(Some(NamedGroup::secp256r1MLKEM768), Some(SUITE)), "SecP256r1MLKEM768 已移除");
         assert!(!negotiated_ok(Some(NamedGroup::X25519), Some(SUITE)));
         assert!(!negotiated_ok(Some(NamedGroup::X25519MLKEM768), Some(rustls::CipherSuite::TLS13_AES_128_GCM_SHA256)));
         assert!(!negotiated_ok(None, None));

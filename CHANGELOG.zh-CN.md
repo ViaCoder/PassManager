@@ -4,6 +4,27 @@
 
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.3.11-rc.37] - 2026-12-12
+
+### 新增
+
+- **后量子 SSH 密钥 `ssh-mldsa44-ed25519`。** SSH 私钥条目可以保存 ML-DSA-44 + Ed25519 混合签名密钥（OpenSSH 10.6 起），
+  `passmanager ssh` / `scp` 用它登录。客户端也接受这种主机密钥，并且优先要求它：服务器同时有旧主机密钥和后量子
+  主机密钥时，记录的是后量子的那把。
+
+### 变更
+
+- **TLS 密钥交换：SecP384r1MLKEM1024 优先，X25519MLKEM768 作为退路。** 网页与 Agent 端口只提供这两个混合组，
+  去掉 SecP256r1MLKEM768。PassManager 客户端发送 SecP384r1MLKEM1024 的密钥份额，客户端连服务器时用 ML-KEM-1024；
+  浏览器仍用 X25519MLKEM768（rustls 服务端按客户端的顺序选组）。旧版客户端照常以 X25519MLKEM768 连接。
+
+### 安全
+
+- **russh 改用 crates.io 的 0.66.1。** 修复 RUSTSEC-2026-0495，并用上 rsa 0.10.0 正式版（Marvin 修复，RUSTSEC-2023-0071），
+  因此删除临时固定的 russh git 提交，以及 `deny.toml`、发布扫描里对应的例外。
+- **依赖修复：** p521 0.14.1（RUSTSEC-2026-0662）、serde_json 1.0.157（RUSTSEC-2026-0649、-0650、-0659）、rustls 0.23.49、
+  serde 1.0.230（1.0.229 已被撤回）。`cargo audit` 与 `cargo deny check` 均无问题。
+
 ## [0.3.11-rc.36] - 2026-12-05
 
 ### 新增

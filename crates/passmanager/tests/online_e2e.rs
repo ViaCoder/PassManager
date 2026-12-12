@@ -146,7 +146,14 @@ fn echo_server() -> u16 {
     let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
     let der = cert.cert.der().clone();
     let key = rustls::pki_types::PrivateKeyDer::Pkcs8(cert.signing_key.serialize_der().into());
-    let cfg = Arc::new(rustls::ServerConfig::builder().with_no_client_auth().with_single_cert(vec![der], key).unwrap());
+    let cfg = Arc::new(
+        rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![der], key)
+            .unwrap(),
+    );
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = l.local_addr().unwrap().port();
     std::thread::spawn(move || {
@@ -329,7 +336,8 @@ fn lan_server_end_to_end() {
     let path = link.split_once(&format!("pm.test:{w}")).unwrap().1.to_string();
     let r = https(&env, "GET", &path, None, None);
     assert_eq!(r.status, 200);
-    assert!(r.body.contains("X25519MLKEM768") && r.body.contains("TLS13_AES_256_GCM_SHA384"), "页面显示协商的后量子算法");
+    // 本项目客户端优先 SecP384r1MLKEM1024，页面显示实际协商的组
+    assert!(r.body.contains("secp384r1MLKEM1024") && r.body.contains("TLS13_AES_256_GCM_SHA384"), "页面显示协商的后量子算法");
     assert!(r.header("content-security-policy").unwrap().starts_with("default-src 'none'"));
     let r = https(&env, "POST", &path, None, Some(""));
     assert_eq!(r.status, 303);

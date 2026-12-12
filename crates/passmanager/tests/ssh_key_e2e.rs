@@ -34,6 +34,19 @@ fn keygen_typed(dir: &Path, name: &str, passphrase: &str, type_args: &[&str]) ->
     (p, fp)
 }
 
+/// 用 russh 生成一次性的 ssh-mldsa44-ed25519 测试密钥（ML-DSA-44 + Ed25519 混合签名，OpenSSH 格式、无口令），
+/// 返回路径与 SHA256 指纹。不依赖系统 ssh-keygen（OpenSSH 10.6 起才支持这种密钥）。
+fn mldsa_key(dir: &Path, name: &str) -> (PathBuf, String) {
+    use russh::keys::ssh_key::{Algorithm, HashAlg, LineEnding, PrivateKey};
+    // 生成密钥对
+    let key = PrivateKey::random(&mut rand::rng(), Algorithm::MlDsa44Ed25519).unwrap();
+    // 写成 OpenSSH 私钥文件
+    let p = dir.join(name);
+    std::fs::write(&p, key.to_openssh(LineEnding::LF).unwrap().as_bytes()).unwrap();
+    // 指纹格式与 ssh-keygen -lf 相同（SHA256:…）
+    (p, key.public_key().fingerprint(HashAlg::Sha256).to_string())
+}
+
 fn have(cmd: &str) -> bool {
     Command::new("sh").args(["-c", &format!("command -v {cmd}")]).output().is_ok_and(|o| o.status.success())
 }
@@ -210,14 +223,14 @@ fn serve_with(
     methods: &[russh::MethodKind],
     mk: impl Fn() -> H + Send + Sync + 'static,
 ) -> Srv {
-    use russh::keys::ssh_key::{Algorithm, EcdsaCurve};
     use std::borrow::Cow;
     let key = russh::keys::decode_secret_key(&std::fs::read_to_string(host_key).unwrap(), None).unwrap();
     let mut preferred = russh::Preferred::DEFAULT.clone();
     let mut k = kex;
     k.extend([russh::kex::EXTENSION_SUPPORT_AS_SERVER, russh::kex::EXTENSION_OPENSSH_STRICT_KEX_AS_SERVER]);
     preferred.kex = Cow::Owned(k);
-    preferred.key = Cow::Owned(vec![Algorithm::Ecdsa { curve: EcdsaCurve::NistP384 }]);
+    // 主机密钥算法跟随载入的密钥（P-384 或 ssh-mldsa44-ed25519），只提供这一种
+    preferred.key = Cow::Owned(vec![key.algorithm()]);
     preferred.cipher = Cow::Owned(vec![russh::cipher::AES_256_GCM]);
     preferred.mac = Cow::Owned(vec![russh::mac::HMAC_SHA512_ETM]);
     let cfg = Arc::new(russh::server::Config {
@@ -461,6 +474,59 @@ fn rsa_key_login_end_to_end() {
     assert!(algs[0] == "rsa-sha2-512" || algs[0] == "rsa-sha2-256", "{algs:?}");
 
     // 私钥的任何一行都不会出现在输出里。
+    for line in client_pem.lines().filter(|l| !l.starts_with("-----")) {
+        assert!(!outputs.contains(line), "输出里出现了私钥内容");
+    }
+    a.task.abort();
+}
+
+/// 后量子混合签名 ssh-mldsa44-ed25519（OpenSSH 10.6 起）：导入一次性的 ML-DSA-44 + Ed25519 私钥只打印指纹；
+/// 测试服务器的主机密钥也是 ssh-mldsa44-ed25519、密钥交换只有 mlkem768x25519-sha256、只接受这把公钥；
+/// 经 PassManager 登录执行命令，服务器验证过的签名算法必须是 ssh-mldsa44-ed25519，私钥内容不出现在输出里。
+#[test]
+fn mldsa_key_login_end_to_end() {
+    let env = Env::setup("sshmldsa");
+    let kd = env.base.join("keys");
+    std::fs::create_dir_all(&kd).unwrap();
+    // 主机密钥与客户端密钥都是 ssh-mldsa44-ed25519
+    let (host, _) = mldsa_key(&kd, "host-mldsa");
+    let (client, client_fp) = mldsa_key(&kd, "client-mldsa");
+    let client_pem = std::fs::read_to_string(&client).unwrap();
+    let client_pub = russh::keys::decode_secret_key(&client_pem, None).unwrap().public_key().clone();
+    // 服务器只认这把公钥，并记下已验证签名的算法
+    let verified: Arc<Mutex<Vec<String>>> = Default::default();
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let mk = {
+        let (client_pub, verified) = (client_pub.clone(), verified.clone());
+        move || H {
+            files: Default::default(),
+            channels: HashMap::new(),
+            allowed: Some(client_pub.clone()),
+            password: None,
+            leak: "nothing-secret".into(),
+            attempts: Default::default(),
+            verified: verified.clone(),
+        }
+    };
+    let a = serve_with(&rt, 0, &host, vec![russh::kex::MLKEM768X25519_SHA256], &[russh::MethodKind::PublicKey], mk);
+
+    // 导入：只打印公钥指纹，算法名是 ssh-mldsa44-ed25519
+    let o = env
+        .run_stdin(&["import", "--ops", "ssh", "--name", "mldsa-key", "--kind", "ssh-key", "--domain", "127.0.0.1"], client_pem.as_bytes());
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert!(stdout(&o).contains(&client_fp), "{}", stdout(&o));
+    let mut outputs = stdout(&o) + &stderr(&o);
+
+    // 用 mldsa 私钥登录并执行命令（主机密钥同样是 mldsa，首次连接记录）
+    let (ok, v, out) = ssh(&env, &format!("deploy@127.0.0.1:{}", a.port), "uptime");
+    assert!(ok, "{out}");
+    assert!(v["stdout"].as_str().unwrap().contains("ran: uptime"), "{out}");
+    outputs += &out;
+    // 服务器验证过一次签名，算法是 ssh-mldsa44-ed25519
+    let algs = verified.lock().unwrap().clone();
+    assert_eq!(algs, vec!["ssh-mldsa44-ed25519".to_string()], "{algs:?}");
+
+    // 私钥的任何一行都不会出现在输出里
     for line in client_pem.lines().filter(|l| !l.starts_with("-----")) {
         assert!(!outputs.contains(line), "输出里出现了私钥内容");
     }
