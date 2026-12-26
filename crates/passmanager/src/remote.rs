@@ -213,6 +213,10 @@ pub fn enroll_cmd(url: &str, o: EnrollOpts) -> ExitCode {
                         println!("  · git-proxy：{m}");
                     }
                 }
+                // 登录页的“一键登录”按钮靠这个协议启动本机程序；没有桌面的机器跳过
+                if let Some(m) = crate::web::ensure() {
+                    println!("  · {m}");
+                }
             }
             println!("测试：{} list", std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_else(|_| "PassManager".into()));
             ExitCode::SUCCESS
@@ -250,6 +254,9 @@ pub fn unenroll() -> ExitCode {
             Ok(false) => {}
             Err(e) => println!("  · {name}：未移除使用规则（{e}）"),
         }
+    }
+    if let Some(m) = crate::web::remove() {
+        println!("  · {m}");
     }
     println!("服务器上的令牌请在网页\"Agent 令牌\"页吊销，或在服务器上运行 passmanager token revoke <ID>。");
     ExitCode::SUCCESS

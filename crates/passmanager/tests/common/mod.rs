@@ -84,12 +84,31 @@ impl Env {
         self.agent_cmd(args).stdin(Stdio::null()).output().unwrap()
     }
 
-    pub fn start(&mut self) {
+    /// 启动服务进程，标准错误追加到服务日志。
+    fn spawn_service(&self) -> Child {
         let log = std::fs::OpenOptions::new().create(true).append(true).open(&self.service_log).unwrap();
-        let child = self.cmd(&["service", "--user"]).stdout(Stdio::null()).stderr(Stdio::from(log)).spawn().unwrap();
-        let t0 = Instant::now();
+        self.cmd(&["service", "--user"]).stdout(Stdio::null()).stderr(Stdio::from(log)).spawn().unwrap()
+    }
+
+    /// 服务日志的最后几行（启动失败时打印）。
+    fn log_tail(&self) -> String {
+        let log = self.service_log();
+        let lines: Vec<&str> = log.lines().collect();
+        lines[lines.len().saturating_sub(8)..].join("\n")
+    }
+
+    pub fn start(&mut self) {
+        let mut child = self.spawn_service();
+        let (t0, mut restarts) = (Instant::now(), 0);
         while !(self.home.join("run/passmanager.sock").exists() && TcpStream::connect(("127.0.0.1", self.agent)).is_ok()) {
-            assert!(t0.elapsed() < Duration::from_secs(60), "service did not start");
+            if let Some(st) = child.try_wait().unwrap() {
+                // 75 = 暂时性故障（例如端口刚被并行的测试占用）：像 systemd 一样重启，最多 20 次；其他退出立即失败。
+                restarts += 1;
+                assert!(st.code() == Some(75) && restarts <= 20, "service exited: {st}\n{}", self.log_tail());
+                std::thread::sleep(Duration::from_millis(500));
+                child = self.spawn_service();
+            }
+            assert!(t0.elapsed() < Duration::from_secs(60), "service did not start\n{}", self.log_tail());
             std::thread::sleep(Duration::from_millis(100));
         }
         self.child = Some(child);
@@ -167,7 +186,7 @@ impl Env {
         std::fs::read_to_string(&self.service_log).unwrap_or_default()
     }
 
-    /// 替身 systemctl / loginctl / launchctl 的目录（只把调用记录到 [`Env::fake_calls`]）。
+    /// 替身 systemctl / loginctl / launchctl / xdg-mime / update-desktop-database 的目录（只把调用记录到 [`Env::fake_calls`]）。
     pub fn fakes(&self) -> PathBuf {
         fake_service_managers(&self.base)
     }
@@ -186,12 +205,12 @@ impl Env {
     }
 }
 
-/// 在 `base/fakes` 写入替身 systemctl / loginctl / launchctl：只把调用追加到 `base/fake-calls.log`，成功退出。
+/// 在 `base/fakes` 写入替身 systemctl / loginctl / launchctl / xdg-mime / update-desktop-database：只把调用追加到 `base/fake-calls.log`，成功退出。
 pub fn fake_service_managers(base: &Path) -> PathBuf {
     let dir = base.join("fakes");
     let log = base.join("fake-calls.log");
     std::fs::create_dir_all(&dir).unwrap();
-    for c in ["systemctl", "loginctl", "launchctl"] {
+    for c in ["systemctl", "loginctl", "launchctl", "xdg-mime", "update-desktop-database"] {
         let p = dir.join(c);
         if !p.exists() {
             let tmp = dir.join(format!(".{c}.tmp"));

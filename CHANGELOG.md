@@ -4,6 +4,17 @@ English | [简体中文](CHANGELOG.zh-CN.md)
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.3.11-rc.38] - 2026-12-26
+
+### Fixed
+
+- **The one-click login button works without a manual setup step.** `passmanager enroll` now registers the
+  `passmanager-web://` protocol on computers with a desktop; before, the button did nothing until
+  `passmanager web --install` had been run. Computers enrolled earlier get it the next time `passmanager web` logs in,
+  and `passmanager unenroll` removes it. `enroll --no-mcp` does not register it.
+- **Release builds for Linux arm64 work with Rust 1.101.** It passes a linker option that Zig rejects; cargo-zigbuild 0.25.1
+  filters it.
+
 ## [0.3.11-rc.37] - 2026-12-12
 
 ### Added

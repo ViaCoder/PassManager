@@ -5,6 +5,7 @@
 //!
 //! `--install` 注册 `passmanager-web://` 协议，登录页的“一键登录”按钮由它接管。处理程序**不接收链接里的任何内容**：
 //! 网页只能触发这一条固定的命令，传不进参数。
+//! `enroll` 会自动注册；更早接入的机器在 `passmanager web` 登录成功后补上（[`ensure`]）；`unenroll` 删除。
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
@@ -163,6 +164,10 @@ pub fn run(ssh: Option<String>) -> ExitCode {
         return ExitCode::from(1);
     }
     let opened = open_page(&page);
+    // 旧版本接入的机器没有注册协议，登录页的按钮点了没反应：这里补上。
+    if let Some(m) = ensure() {
+        println!("{m}");
+    }
     if !opened {
         eprintln!("无法自动打开浏览器：请在 2 分钟内用浏览器打开 {}", page.display());
     }
@@ -171,11 +176,109 @@ pub fn run(ssh: Option<String>) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// desktop 文件里的程序还在不在（被移走或删除后要重新注册）。
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn entry_alive(text: &str) -> bool {
+    text.lines()
+        .find_map(|l| l.strip_prefix("Exec=\"")) // 取 Exec= 这一行
+        .and_then(|l| l.split('"').next()) // 引号里的程序路径
+        .is_some_and(|p| Path::new(p).is_file())
+}
+
+/// Linux 的 desktop 文件位置。
+#[cfg(target_os = "linux")]
+fn desktop_file() -> PathBuf {
+    home().join(".local/share/applications/passmanager-web.desktop")
+}
+
+/// 有没有桌面工具：没有 xdg-mime 的机器（服务器）不需要注册。
+#[cfg(target_os = "linux")]
+fn has_desktop() -> bool {
+    std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join("xdg-mime").is_file()))
+}
+
+/// 已经注册，并且指向的程序还在。
+#[cfg(target_os = "linux")]
+fn registered() -> bool {
+    let query = Command::new("xdg-mime").args(["query", "default", "x-scheme-handler/passmanager-web"]).output();
+    std::fs::read_to_string(desktop_file()).is_ok_and(|t| entry_alive(&t))
+        && query.is_ok_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "passmanager-web.desktop")
+}
+
+/// 删除注册，返回是否删掉了东西。
+#[cfg(target_os = "linux")]
+fn unregister() -> bool {
+    let f = desktop_file();
+    let removed = std::fs::remove_file(&f).is_ok();
+    if let (true, Some(dir)) = (removed, f.parent()) {
+        let _ = Command::new("update-desktop-database").arg(dir).status(); // 刷新缓存；没有这个命令也不要紧
+    }
+    removed
+}
+
+#[cfg(target_os = "macos")]
+fn app_dir() -> PathBuf {
+    home().join("Applications/PassManager Web.app")
+}
+
+#[cfg(not(target_os = "linux"))]
+fn has_desktop() -> bool {
+    cfg!(any(target_os = "macos", windows))
+}
+
+#[cfg(target_os = "macos")]
+fn registered() -> bool {
+    app_dir().join("Contents/MacOS/passmanager-web").is_file()
+}
+
+#[cfg(target_os = "macos")]
+fn unregister() -> bool {
+    std::fs::remove_dir_all(app_dir()).is_ok()
+}
+
+#[cfg(windows)]
+fn registered() -> bool {
+    let key = r"HKCU\Software\Classes\passmanager-web\shell\open\command";
+    Command::new("reg").args(["query", key, "/ve"]).output().is_ok_and(|o| o.status.success())
+}
+
+#[cfg(windows)]
+fn unregister() -> bool {
+    Command::new("reg").args(["delete", r"HKCU\Software\Classes\passmanager-web", "/f"]).output().is_ok_and(|o| o.status.success())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+fn registered() -> bool {
+    false
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+fn unregister() -> bool {
+    false
+}
+
+/// 还没注册就注册；返回要告诉用户的一句话。已注册或没有桌面时返回 None。失败不影响调用方。
+pub fn ensure() -> Option<String> {
+    if !has_desktop() || registered() {
+        return None;
+    }
+    let r = std::env::current_exe().map_err(|e| e.to_string()).and_then(|p| register(&p.display().to_string()));
+    Some(match r {
+        Ok(_) => "网页一键登录：已注册 passmanager-web:// 协议".to_string(),
+        Err(e) => format!("网页一键登录：没能注册协议（{e}），可以稍后运行 passmanager web --install"),
+    })
+}
+
+/// `unenroll` 时删除注册；返回要告诉用户的一句话。
+pub fn remove() -> Option<String> {
+    unregister().then(|| "网页一键登录：已删除 passmanager-web:// 协议".to_string())
+}
+
 #[cfg(target_os = "linux")]
 fn register(exe: &str) -> Result<String, String> {
-    let dir = home().join(".local/share/applications");
+    let f = desktop_file();
+    let dir = f.parent().unwrap_or(Path::new(".")).to_path_buf();
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let f = dir.join("passmanager-web.desktop");
     std::fs::write(&f, desktop_entry(exe)).map_err(|e| e.to_string())?;
     let _ = Command::new("update-desktop-database").arg(&dir).status();
     let ok = Command::new("xdg-mime").args(["default", "passmanager-web.desktop", "x-scheme-handler/passmanager-web"]).status();
@@ -188,7 +291,7 @@ fn register(exe: &str) -> Result<String, String> {
 #[cfg(target_os = "macos")]
 fn register(exe: &str) -> Result<String, String> {
     use std::os::unix::fs::PermissionsExt;
-    let app = home().join("Applications/PassManager Web.app");
+    let app = app_dir();
     let macos = app.join("Contents/MacOS");
     std::fs::create_dir_all(&macos).map_err(|e| e.to_string())?;
     std::fs::write(app.join("Contents/Info.plist"), mac_plist()).map_err(|e| e.to_string())?;
@@ -279,6 +382,17 @@ mod tests {
         let m = mac_launcher("/a b/it's");
         assert!(m.contains("exec '/a b/it'\\''s' web\n") && !m.contains("$@") && !m.contains("$1"));
         assert!(mac_plist().contains("<string>passmanager-web</string>"));
+    }
+
+    #[test]
+    fn entry_alive_checks_the_program() {
+        let d = tempfile::tempdir().unwrap();
+        let exe = d.path().join("Pass Manager");
+        let text = desktop_entry(exe.to_str().unwrap());
+        assert!(!entry_alive(&text), "程序不存在");
+        std::fs::write(&exe, "").unwrap();
+        assert!(entry_alive(&text));
+        assert!(!entry_alive("") && !entry_alive("Exec=\n"), "残缺的文件");
     }
 
     #[test]

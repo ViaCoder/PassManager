@@ -568,6 +568,14 @@ fn run_agent_setup(single: bool) {
         assert!(!o.status.success() && stderr(&o).contains("not found"), "{}", stderr(&o));
     }
 
+    // ---- enroll 自动注册网页一键登录的协议（Linux 桌面）；安装的是包装脚本，注册的是它启动的程序 ----
+    let entry = h2.join(".local/share/applications/passmanager-web.desktop");
+    if cfg!(target_os = "linux") {
+        let text = std::fs::read_to_string(&entry).unwrap();
+        assert!(text.contains(&format!("Exec=\"{}\" web\n", BIN)), "{text}");
+        assert!(env.fake_calls().contains("xdg-mime default passmanager-web.desktop x-scheme-handler/passmanager-web"));
+    }
+
     // ---- unenroll：移除 MCP 配置与远程配置；用户自己的指令文件内容不变 ----
     let o = Command::new(BIN).arg("unenroll").env("HOME", &h2).env("PATH", &path).env_remove("PASSMANAGER_CONFIG_DIR").output().unwrap();
     assert!(o.status.success(), "{}", stderr(&o));
@@ -576,6 +584,7 @@ fn run_agent_setup(single: bool) {
     assert_eq!(std::fs::read_to_string(h2.join(".claude/CLAUDE.md")).unwrap(), "# my own rules\n");
     assert!(!h2.join(".codex/AGENTS.md").exists());
     assert!(!h2.join(".config/passmanager/remote.toml").exists());
+    assert!(!entry.exists(), "网页一键登录的协议已删除");
     assert!(!std::fs::read_to_string(h2.join(".claude.json")).unwrap().contains("passmanager"));
 
     // ---- 不在允许网段的来源：/a/ 也连握手都没有 ----

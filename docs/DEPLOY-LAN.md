@@ -102,7 +102,7 @@ From your own enrolled computer, one command opens it (no password, no copying a
 
 ```sh
 passmanager web --ssh root@192.0.2.5      # first time: the server's SSH target, remembered afterwards
-passmanager web --install                 # enables the one-click button on the login page
+passmanager web --install                 # one-click button on the login page; enroll already does this
 ```
 
 `passmanager web` logs in to the server through PassManager, runs `passmanager login --auto` and opens the browser, which

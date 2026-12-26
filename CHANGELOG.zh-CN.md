@@ -4,6 +4,15 @@
 
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.3.11-rc.38] - 2026-12-26
+
+### 修复
+
+- **登录页的“一键登录”按钮不用再手动设置。** `passmanager enroll` 会在有桌面的电脑上自动注册 `passmanager-web://` 协议；
+  以前没运行过 `passmanager web --install` 时，点按钮没有反应。更早接入的电脑在下一次用 `passmanager web` 登录时补上，
+  `passmanager unenroll` 会删除它。`enroll --no-mcp` 不注册。
+- **Linux arm64 发布包可以用 Rust 1.101 构建。** 新版 Rust 会传一个 Zig 不认识的链接选项，cargo-zigbuild 0.25.1 会过滤它。
+
 ## [0.3.11-rc.37] - 2026-12-12
 
 ### 新增

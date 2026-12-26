@@ -110,7 +110,7 @@ passmanager cert remove lab.example.com
 
 ```sh
 passmanager web --ssh root@192.0.2.5      # 第一次写服务器的 SSH 目标，之后记住
-passmanager web --install                 # 启用登录页的一键登录按钮
+passmanager web --install                 # 登录页的一键登录按钮；enroll 时已自动注册
 ```
 
 `passmanager web` 经 PassManager 登录服务器，运行 `passmanager login --auto`，然后打开浏览器直接进入管理页面。链接不会出现在命令行或输出里，
